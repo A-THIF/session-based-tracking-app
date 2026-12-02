@@ -14,20 +14,24 @@ import '../theme/trace_colors.dart';
 import '../theme/trace_typography.dart';
 import 'spotlight_screen.dart';
 import '../config/constants.dart';
+
 class TrackingScreen extends ConsumerStatefulWidget {
   const TrackingScreen({super.key});
   @override
   ConsumerState<TrackingScreen> createState() => _TrackingScreenState();
 }
+
 class _TrackingScreenState extends ConsumerState<TrackingScreen> {
   final MapController _mapController = MapController();
   bool _backgroundStarted = false;
   DateTime? _lastBackPress;
+
   @override
   void initState() {
     super.initState();
     Future.microtask(_maybeStartBackgroundService);
   }
+
   void _maybeStartBackgroundService() {
     final session = ref.read(sessionProvider);
     if (session.status == SessionStatus.tracking &&
@@ -42,6 +46,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
       });
     }
   }
+
   void _fitCamera(TrackingData data) {
     final isOverview =
         ref.read(mapNavigationProvider).cameraMode == CameraMode.overview;
@@ -61,6 +66,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
       ),
     );
   }
+
   Future<bool> _onWillPop() async {
     final now = DateTime.now();
     if (_lastBackPress == null ||
@@ -74,6 +80,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
     ref.read(sessionProvider.notifier).cancelSession();
     return true;
   }
+
   @override
   Widget build(BuildContext context) {
     final session = ref.watch(sessionProvider);
@@ -81,6 +88,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
     final peerName = session.presentMembers.isNotEmpty
         ? session.presentMembers.first
         : 'Peer';
+
     // Guest intercept: host killed the session remotely.
     ref.listen<SessionState>(sessionProvider, (_, next) {
       if (next.status == SessionStatus.terminated && mounted) {
@@ -120,6 +128,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
         );
       }
     });
+
     // Host intercept: a peer has left the session.
     ref.listen<SessionState>(sessionProvider, (previous, next) {
       if (!next.isHost) return;
@@ -135,6 +144,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
         );
       }
     });
+
     // Task 13: one-shot low battery snackbar.
     ref.listen<AsyncValue<TrackingData>>(liveTrackingProvider, (_, next) {
       final data = next.valueOrNull;
@@ -153,6 +163,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
           .read(liveTrackingProvider.notifier)
           .clearBatteryWarning();
     });
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) async {
@@ -166,6 +177,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
         error: (err, _) => Scaffold(body: Center(child: Text('Error: $err'))),
         data: (data) {
           WidgetsBinding.instance.addPostFrameCallback((_) => _fitCamera(data));
+
           return Scaffold(
             backgroundColor: const Color(0xFF0F172A),
             body: Stack(
@@ -188,6 +200,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                       .read(mapNavigationProvider.notifier)
                       .resetToOverview(),
                 ),
+
                 // 2. PROXIMITY CARD
                 Positioned(
                   left: 16,
@@ -206,6 +219,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                     onSpotlightToggle: () async {
                       // Trigger Ably via Provider
                       ref.read(liveTrackingProvider.notifier).toggleSpotlight();
+
                       if (!context.mounted) return;
                       await Navigator.push(
                         context,
@@ -228,6 +242,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                     },
                   ),
                 ),
+
                 // 3. ROUTE LOADING OVERLAY — Positioned.fill keeps it below FABs
                 // IgnorePointer stops it eating touches once route arrives.
                 Positioned.fill(
@@ -260,12 +275,14 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                     ),
                   ),
                 ),
+
                 // 4. RECENTER FAB — always above overlay
                 const Positioned(
                   top: 52,
                   right: 16,
                   child: RecenterFab(),
                 ),
+
                 // 5. ROLE-BASED SESSION BUTTON — always above overlay
                 Positioned(
                   top: 52,
@@ -274,6 +291,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                       ? const EndSessionButton()
                       : const LeaveSessionButton(),
                 ),
+
                 // 6. WAITING UI
                 if (data.peerPos == null)
                   Positioned.fill(
@@ -305,6 +323,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                       ),
                     ),
                   ),
+
                 // 7. PEER SPOTLIGHT OVERLAY
                 if (data.isPeerSpotlighting)
                   Positioned.fill(

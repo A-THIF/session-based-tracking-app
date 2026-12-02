@@ -11,7 +11,7 @@ class ProfileBadgeWidget extends ConsumerWidget {
 
     return userAsync.when(
       loading: () => const SizedBox.shrink(),
-      error: (_, __) => const SizedBox.shrink(),
+      error: (_, _) => const SizedBox.shrink(),
       data: (user) {
         if (user == null) return const SizedBox.shrink();
         return Container(
