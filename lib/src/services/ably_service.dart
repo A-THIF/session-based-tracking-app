@@ -85,7 +85,12 @@ class AblyService {
     double heading = 0,
     double speed = 0, // ADD
   }) {
-    _channel!.publish(
+    // Connection already torn down (session ended / left). Drop the packet
+    // instead of throwing from a GPS callback.
+    final channel = _channel;
+    if (channel == null) return;
+
+    channel.publish(
       name: 'location_update',
       data: {
         'lat': lat,

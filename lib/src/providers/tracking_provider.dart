@@ -9,6 +9,7 @@ import '../services/routing_service.dart';
 import 'session_provider.dart';
 import '../utils/navigation_utils.dart';
 import '../utils/kalman_filter.dart';
+import '../utils/route_metrics.dart';
 import '../utils/route_snapper.dart';
 
 const int _kPacketTimeoutMs = 7000;
@@ -109,7 +110,7 @@ class TrackingData {
   }
 }
 
-class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
+class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
   StreamSubscription<Position>? _gpsSub;
   StreamSubscription? _ablySub;
   Timer? _watchdog;
@@ -118,11 +119,14 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
   bool _isBatteryLow = false;
   bool _batteryWarningShown = false;
   bool _gpsRetryPending = false; // Fix 2.2: prevents stacked retry timers
+  bool _stopped = false; // set once teardown starts; blocks late GPS packets
 
   final RoutingService _routingService = RoutingService();
 
   DateTime? _lastRouteFetch;
   LatLng? _lastRoutePos;
+  LatLng? _lastRoutePeer;
+  bool _routeFetchInFlight = false;
   String? _currentSessionCode;
   DateTime _lastPeerPacket = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -135,7 +139,18 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
 
   @override
   Future<TrackingData> build() async {
+    _stopped = false;
     ref.onDispose(_dispose);
+
+    // Session lifecycle guard: as soon as the session stops tracking (host
+    // ended, guest left, remote termination, startup error) this notifier
+    // cancels its GPS stream, timers and Ably listener so nothing keeps
+    // publishing while the UI is still unwinding.
+    ref.listen<SessionState>(sessionProvider, (previous, next) {
+      if (next.status != SessionStatus.tracking) {
+        _stopTrackingResources();
+      }
+    });
 
     final session = ref.read(sessionProvider);
 
@@ -217,13 +232,12 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
         : const Duration(seconds: 1);  // normal 1Hz
 
     _gpsSub = Geolocator.getPositionStream(
-      locationSettings: AndroidSettings(
-        accuracy: LocationAccuracy.best,
-        intervalDuration: interval,
-        distanceFilter: 0,
-      ),
+      locationSettings: _locationSettings(interval),
     ).listen(
       (pos) {
+        // Late packet after teardown — must never publish.
+        if (_stopped) return;
+
         // Recover from GPS loss if it was previously flagged
         final current = state.valueOrNull ?? const TrackingData();
         final wasLost = current.isGpsLost;
@@ -281,7 +295,7 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
             _gpsRetryPending = true;
             Future.delayed(const Duration(seconds: 10), () {
               _gpsRetryPending = false;
-              if (_started) {
+              if (_started && !_stopped) {
                 debugPrint('[GPS] Retrying stream after error...');
                 _startGpsPublisher(ablyService, myDeviceId);
               }
@@ -292,8 +306,28 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
     );
   }
 
-  // ── Task 13: Battery monitor — polls every 60s, restarts GPS on change ───
+  /// Geolocator ignores `AndroidSettings` on Apple platforms, so background
+  /// tracking on iOS needs `AppleSettings` plus the `location` background mode
+  /// declared in `Info.plist`.
+  LocationSettings _locationSettings(Duration interval) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return AppleSettings(
+        accuracy: LocationAccuracy.best,
+        distanceFilter: 0,
+        activityType: ActivityType.otherNavigation,
+        pauseLocationUpdatesAutomatically: false,
+        showBackgroundLocationIndicator: true,
+        allowBackgroundLocationUpdates: true,
+      );
+    }
+    return AndroidSettings(
+      accuracy: LocationAccuracy.best,
+      intervalDuration: interval,
+      distanceFilter: 0,
+    );
+  }
 
+  // ── Task 13: Battery monitor — polls every 60s, restarts GPS on change ───
   void _startBatteryMonitor(AblyService ablyService, String myDeviceId) {
     _batteryTimer?.cancel();
     _batteryTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
@@ -349,6 +383,8 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
 
     _ablySub = ablyService.getLocationStream().listen(
       (msg) {
+        if (_stopped) return;
+
         // 🟢 1. Handle spotlight signal FIRST
         if (msg.name == 'spotlight') {
           final raw = Map<String, dynamic>.from(msg.data as Map);
@@ -421,11 +457,11 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
   }
 
   void _maybeUpdateRoute(LatLng? myPos, LatLng peerPos) async {
-    if (myPos == null) return;
+    if (myPos == null || _stopped || _routeFetchInFlight) return;
 
     final now = DateTime.now();
-    double distanceMoved = 0;
 
+    double distanceMoved = double.infinity;
     if (_lastRoutePos != null) {
       distanceMoved = Geolocator.distanceBetween(
         _lastRoutePos!.latitude,
@@ -435,49 +471,73 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
       );
     }
 
-    if (_lastRouteFetch == null ||
-        (now.difference(_lastRouteFetch!).inSeconds > 60 &&
-            distanceMoved > 200)) {
-      _lastRouteFetch = now;
-      _lastRoutePos = myPos;
+    double peerMoved = double.infinity;
+    if (_lastRoutePeer != null) {
+      peerMoved = Geolocator.distanceBetween(
+        _lastRoutePeer!.latitude,
+        _lastRoutePeer!.longitude,
+        peerPos.latitude,
+        peerPos.longitude,
+      );
+    }
 
-      try {
-        final routeData = await _routingService.getWaterfallRoute(
-          myPos,
-          peerPos,
-        );
+    final elapsed = _lastRouteFetch == null
+        ? null
+        : now.difference(_lastRouteFetch!);
 
-        final dist = routeData.distanceMeters;
-        final distLabel = dist >= 1000
-            ? '${(dist / 1000).toStringAsFixed(2)} km'
-            : '${dist.toStringAsFixed(0)} m';
+    // Refresh when either end of the route has meaningfully moved. Tracking
+    // only self-movement meant the route (and its ETA) stayed stale whenever
+    // the peer was the one moving. 15s is the floor, so a 1 Hz packet stream
+    // cannot hammer the routing provider.
+    final needsFetch =
+        elapsed == null ||
+        (elapsed.inSeconds > 60 && distanceMoved > 200) ||
+        (elapsed.inSeconds > 15 && peerMoved > 150);
+    if (!needsFetch) return;
 
-        final etaSec = routeData.durationSeconds;
-        final etaLabel = etaSec > 60
-            ? '${etaSec ~/ 60}m ${etaSec % 60}s'
-            : '${etaSec}s';
+    _routeFetchInFlight = true;
+    _lastRouteFetch = now;
+    _lastRoutePos = myPos;
+    _lastRoutePeer = peerPos;
 
-        state = AsyncData(
-          _recalc(
-            state.value!.copyWith(
-              routePoints: routeData.points,
-              distanceLabel: distLabel,
-              etaLabel: etaLabel,
-              roadDistance: dist,
-              roadDuration: etaSec,
+    try {
+      final routeData = await _routingService.getWaterfallRoute(
+        myPos,
+        peerPos,
+      );
+      if (_stopped) return;
+
+      final current = state.valueOrNull;
+      if (current == null) return;
+
+      // ETA is a walking readout, so it is derived from the routed distance
+      // rather than the provider's driving duration.
+      final etaSeconds = RouteMetrics.walkingSeconds(routeData.distanceMeters);
+
+      state = AsyncData(
+        _recalc(
+          current.copyWith(
+            routePoints: routeData.points,
+            distanceLabel: RouteMetrics.distanceLabel(
+              routeData.distanceMeters,
             ),
+            etaLabel: RouteMetrics.etaLabel(etaSeconds),
+            roadDistance: routeData.distanceMeters,
+            roadDuration: routeData.durationSeconds,
           ),
-        );
-      } catch (e) {
-        debugPrint('[Routing] Error: $e');
-      }
+        ),
+      );
+    } catch (e) {
+      debugPrint('[Routing] Error: $e');
+    } finally {
+      _routeFetchInFlight = false;
     }
   }
 
   TrackingData _recalc(TrackingData data) {
     if (data.myPos == null || data.peerPos == null) return data;
 
-    final dist = Geolocator.distanceBetween(
+    final straightLine = Geolocator.distanceBetween(
       data.myPos!.latitude,
       data.myPos!.longitude,
       data.peerPos!.latitude,
@@ -485,21 +545,17 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
     );
 
     // 🟢 Haptic Feedback Trigger for proximity
-    if (dist < 5) {
+    if (straightLine < 5) {
       HapticFeedback.vibrate();
     }
 
-    final etaSec = (dist / 1.4).round();
-    final distLabel = dist >= 1000
-        ? '${(dist / 1000).toStringAsFixed(2)} km'
-        : '${dist.toStringAsFixed(0)} m';
-
-    final etaLabel = etaSec > 60
-        ? '${etaSec ~/ 60}m ${etaSec % 60}s'
-        : '${etaSec}s';
+    // A road route is the better measurement. Only fall back to the
+    // straight-line/walking estimate when no route is available — otherwise
+    // every GPS tick would overwrite the routed numbers.
+    final hasRoadRoute = data.routePoints.length > 1;
 
     double bearing;
-    if (data.routePoints.length > 1) {
+    if (hasRoadRoute) {
       final targetIndex = data.routePoints.length > 5 ? 5 : 1;
       bearing = NavigationUtils.calculateBearing(
         data.myPos!,
@@ -510,10 +566,15 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
     }
 
     return data.copyWith(
-      distanceLabel: distLabel,
-      etaLabel: etaLabel,
+      distanceLabel: hasRoadRoute
+          ? data.distanceLabel
+          : RouteMetrics.distanceLabel(straightLine),
+      etaLabel: hasRoadRoute
+          ? data.etaLabel
+          : RouteMetrics.etaLabel(RouteMetrics.walkingSeconds(straightLine)),
+      roadDistance: hasRoadRoute ? data.roadDistance : straightLine,
       targetBearing: bearing,
-      isCompassMode: data.isCompassMode || dist < 25,
+      isCompassMode: data.isCompassMode || straightLine < 25,
     );
   }
 
@@ -539,11 +600,26 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
     }
   }
 
-  void _dispose() {
+  /// Cancels GPS collection, timers and the Ably peer listener.
+  ///
+  /// Idempotent: safe to call from the session listener, from [dispose], or
+  /// more than once. Does not touch the shared [AblyService] connection.
+  void _stopTrackingResources() {
+    _stopped = true;
     _gpsSub?.cancel();
+    _gpsSub = null;
     _ablySub?.cancel();
+    _ablySub = null;
     _watchdog?.cancel();
+    _watchdog = null;
     _batteryTimer?.cancel();
+    _batteryTimer = null;
+    _gpsRetryPending = false;
+    _started = false;
+  }
+
+  void _dispose() {
+    _stopTrackingResources();
     // Detach channel subscriptions so a notifier rebuild doesn't create
     // a second listener on the same channel (Fix 2.1).
     try {
@@ -551,12 +627,10 @@ class LiveTrackingNotifier extends AsyncNotifier<TrackingData> {
     } catch (_) {
       // provider may already be disposed
     }
-    _gpsRetryPending = false;
-    _started = false;
   }
 }
 
 final liveTrackingProvider =
-    AsyncNotifierProvider<LiveTrackingNotifier, TrackingData>(
+    AsyncNotifierProvider.autoDispose<LiveTrackingNotifier, TrackingData>(
       LiveTrackingNotifier.new,
     );

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:ably_flutter/ably_flutter.dart' as ably;
 import 'package:flutter/foundation.dart';
@@ -6,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/session_model.dart';
 import '../services/api_service.dart';
 import '../services/ably_service.dart';
+import '../services/background_tracking.dart';
 
 enum SessionStatus { idle, loading, waiting, tracking, error, terminated }
 
@@ -115,6 +117,8 @@ class SessionNotifier extends StateNotifier<SessionState> {
       );
       await _initAbly(session.code, id);
     } catch (e) {
+      // Startup failed — make sure no background tracking survives it.
+      await _stopBackgroundTracking();
       _api.sendRemoteLog("SESSION_CREATE_FAIL", "N/A", e.toString());
       state = state.copyWith(
         status: SessionStatus.error,
@@ -142,6 +146,8 @@ class SessionNotifier extends StateNotifier<SessionState> {
       await _saveActiveSession(code);
       await _initAbly(code, id);
     } catch (e) {
+      // Startup failed — make sure no background tracking survives it.
+      await _stopBackgroundTracking();
       state = state.copyWith(
         status: SessionStatus.error,
         errorMessage: _friendlyError(e.toString()),
@@ -228,19 +234,49 @@ class SessionNotifier extends StateNotifier<SessionState> {
 
   // ── Cancel / leave session ────────────────────────────────────────────────
 
+  /// Stops the background GPS/Ably publisher for this device.
+  ///
+  /// Called on every exit path. Never throws: stopping an already-stopped
+  /// service is a no-op.
+  Future<void> _stopBackgroundTracking() async {
+    try {
+      await _ref.read(backgroundTrackingProvider).stop();
+    } catch (e) {
+      debugPrint('[Session] stop background tracking failed: $e');
+    }
+  }
+
+  /// Removes the stored session credential once the session is over.
+  Future<void> _clearSessionToken(String? code) async {
+    if (code == null || code.isEmpty) return;
+    try {
+      await _api.clearSessionToken(code);
+    } catch (e) {
+      debugPrint('[Session] clear credential failed: $e');
+    }
+  }
+
   /// Host path: fires HTTP end + Ably broadcast before clearing local state.
   /// Guest path: just disposes Ably and resets state.
   Future<void> cancelSession() async {
+    // Stop publishing immediately — before any network teardown.
+    await _stopBackgroundTracking();
+
     final sessionCode = state.session?.code;
     final wasHost = state.isHost;
 
     if (wasHost && sessionCode != null) {
       try {
+        // The host credential is what the backend verifies. It is cleared by
+        // a successful end, so a failed attempt can still be retried.
+        final deviceId = state.deviceId ?? await _getUuid();
         _ref.read(ablyServiceProvider).publishSessionEnded();
-        await _api.endSession(sessionCode);
+        await _api.endSession(sessionCode, deviceId);
       } catch (e) {
         debugPrint('[Session] endSession HTTP failed: $e');
       }
+    } else {
+      await _clearSessionToken(sessionCode);
     }
 
     _ref.read(ablyServiceProvider).dispose();
@@ -251,6 +287,9 @@ class SessionNotifier extends StateNotifier<SessionState> {
   /// Guest path: quietly drops local connection without touching the backend.
   /// The session stays alive for the host.
   Future<void> leaveSession() async {
+    final sessionCode = state.session?.code;
+    await _stopBackgroundTracking();
+    await _clearSessionToken(sessionCode);
     await _clearActiveSession();
     _ref.read(ablyServiceProvider).dispose();
     state = const SessionState();
@@ -275,6 +314,7 @@ class SessionNotifier extends StateNotifier<SessionState> {
       return true;
     } catch (e) {
       // Room is gone — clear stale key and drop back to idle.
+      await _clearSessionToken(code);
       await _clearActiveSession();
       state = state.copyWith(
         status: SessionStatus.idle,
@@ -288,6 +328,11 @@ class SessionNotifier extends StateNotifier<SessionState> {
   /// Sets status to [SessionStatus.terminated] so the UI can show a dialog
   /// before navigating away — keeps BuildContext out of this notifier.
   void _handleRemoteTermination() {
+    // The host is gone — this device must stop publishing immediately, even
+    // before the guest dismisses the "Session Ended" dialog.
+    final sessionCode = state.session?.code;
+    unawaited(_stopBackgroundTracking());
+    unawaited(_clearSessionToken(sessionCode));
     _ref.read(ablyServiceProvider).dispose();
     state = state.copyWith(status: SessionStatus.terminated);
   }

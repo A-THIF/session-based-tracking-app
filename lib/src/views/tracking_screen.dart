@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_map/flutter_map.dart';
-import 'package:flutter_background_service/flutter_background_service.dart';
 import '../providers/session_provider.dart';
 import '../providers/tracking_provider.dart';
 import '../providers/map_navigation_provider.dart';
+import '../services/background_tracking.dart';
 import '../widgets/tracking/map_view_widget.dart';
 import '../widgets/proximity_info_widget.dart';
 import '../widgets/recenter_fab.dart';
@@ -23,6 +23,7 @@ class TrackingScreen extends ConsumerStatefulWidget {
 
 class _TrackingScreenState extends ConsumerState<TrackingScreen> {
   final MapController _mapController = MapController();
+  BackgroundTracking? _backgroundTracking;
   bool _backgroundStarted = false;
   DateTime? _lastBackPress;
 
@@ -32,6 +33,14 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
     Future.microtask(_maybeStartBackgroundService);
   }
 
+  @override
+  void dispose() {
+    // Safety net: whatever route change tore this screen down, this device
+    // must not keep collecting or publishing session locations afterwards.
+    _backgroundTracking?.stop();
+    super.dispose();
+  }
+
   void _maybeStartBackgroundService() {
     final session = ref.read(sessionProvider);
     if (session.status == SessionStatus.tracking &&
@@ -39,11 +48,12 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
         session.session != null &&
         !_backgroundStarted) {
       _backgroundStarted = true;
-      FlutterBackgroundService().invoke('startTracking', {
-        'sessionCode': session.session!.code,
-        'deviceId': session.deviceId!,
-        'backendUrl': AppConfig.baseUrl, // 🟢 Use the actual config
-      });
+      _backgroundTracking = ref.read(backgroundTrackingProvider);
+      _backgroundTracking!.start(
+        sessionCode: session.session!.code,
+        deviceId: session.deviceId!,
+        backendUrl: AppConfig.baseUrl, // 🟢 Use the actual config
+      );
     }
   }
 
@@ -207,7 +217,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                   right: 16,
                   bottom: 28,
                   child: ProximityInfoWidget(
-                    distance: '${data.roadDistance.toStringAsFixed(0)} m',
+                    distance: data.distanceLabel,
                     eta: data.etaLabel,
                     myName: session.username ?? 'Me',
                     peerName: peerName,
