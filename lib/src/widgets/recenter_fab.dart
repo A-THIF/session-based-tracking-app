@@ -8,7 +8,8 @@ import '../theme/trace_colors.dart';
 /// - [CameraMode.overview] → crosshair icon  (fit both users)
 /// - [CameraMode.guided]   → compass icon    (lock to self, heading-up)
 ///
-/// Tapping calls [toggleCameraMode] on the provider.
+/// Tapping toggles [CameraMode]: overview (fit both users) ↔ guided (locked
+/// to self, heading-up when a compass is available).
 /// The map view calls [resetToOverview] directly when it detects a user drag.
 class RecenterFab extends ConsumerWidget {
   const RecenterFab({super.key});

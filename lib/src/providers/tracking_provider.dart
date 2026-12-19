@@ -40,6 +40,10 @@ class TrackingData {
   final double targetBearing;
   final bool isCompassMode;
 
+  /// True when [routePoints] is a straight-line estimate rather than a road
+  /// route (routing failed, unauthorized, or timed out).
+  final bool isRouteFallback;
+
   const TrackingData({
     this.myPos,
     this.peerPos,
@@ -61,6 +65,7 @@ class TrackingData {
     this.isPeerSpotlighting = false,
     this.isGpsLost = false,
     this.showBatteryWarning = false,
+    this.isRouteFallback = false,
   });
 
   TrackingData copyWith({
@@ -84,6 +89,7 @@ class TrackingData {
     bool? isPeerSpotlighting,
     bool? isGpsLost,
     bool? showBatteryWarning,
+    bool? isRouteFallback,
   }) {
     return TrackingData(
       myPos: myPos ?? this.myPos,
@@ -106,6 +112,7 @@ class TrackingData {
       isPeerSpotlighting: isPeerSpotlighting ?? this.isPeerSpotlighting,
       isGpsLost: isGpsLost ?? this.isGpsLost,
       showBatteryWarning: showBatteryWarning ?? this.showBatteryWarning,
+      isRouteFallback: isRouteFallback ?? this.isRouteFallback,
     );
   }
 }
@@ -504,6 +511,8 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
       final routeData = await _routingService.getWaterfallRoute(
         myPos,
         peerPos,
+        sessionCode: _currentSessionCode,
+        deviceId: ref.read(sessionProvider).deviceId,
       );
       if (_stopped) return;
 
@@ -524,11 +533,35 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
             etaLabel: RouteMetrics.etaLabel(etaSeconds),
             roadDistance: routeData.distanceMeters,
             roadDuration: routeData.durationSeconds,
+            isRouteFallback: routeData.isFallback,
           ),
         ),
       );
     } catch (e) {
-      debugPrint('[Routing] Error: $e');
+      debugPrint('[Routing] Error: $e — using straight-line estimate.');
+      if (!_stopped) {
+        final fallback = RoadRoute.fallback(myPos, peerPos);
+        final current = state.valueOrNull;
+        if (current != null) {
+          final etaSeconds = RouteMetrics.walkingSeconds(
+            fallback.distanceMeters,
+          );
+          state = AsyncData(
+            _recalc(
+              current.copyWith(
+                routePoints: fallback.points,
+                distanceLabel: RouteMetrics.distanceLabel(
+                  fallback.distanceMeters,
+                ),
+                etaLabel: RouteMetrics.etaLabel(etaSeconds),
+                roadDistance: fallback.distanceMeters,
+                roadDuration: fallback.durationSeconds,
+                isRouteFallback: true,
+              ),
+            ),
+          );
+        }
+      }
     } finally {
       _routeFetchInFlight = false;
     }

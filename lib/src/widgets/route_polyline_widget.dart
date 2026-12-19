@@ -1,44 +1,63 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
+import 'dart:ui' show Color;
 import 'package:latlong2/latlong.dart';
+import 'package:maplibre/maplibre.dart';
 import '../theme/trace_colors.dart';
 
-class RouteLineWidget extends StatelessWidget {
-  final List<LatLng> routePoints;
+/// Builds the route line as MapLibre style layers.
+///
+/// Three stacked lines recreate the neon glow for a road route: a wide
+/// translucent base, a mid rim and a solid core on top.
+///
+/// When [isFallback] is true the geometry is only a straight-line estimate, so
+/// it is drawn in warning amber with a dashed core — visually distinct from a
+/// road route instead of pretending to be one.
+List<Layer> buildRoutePolylineLayers(
+  List<LatLng> routePoints, {
+  bool isFallback = false,
+}) {
+  if (routePoints.isEmpty) return const [];
 
-  const RouteLineWidget({super.key, required this.routePoints});
+  final geometry = LineString.from(
+    routePoints
+        .map((p) => Geographic(lon: p.longitude, lat: p.latitude))
+        .toList(growable: false),
+  );
+  final Feature<LineString> feature = Feature(geometry: geometry);
 
-  @override
-  Widget build(BuildContext context) {
-    if (routePoints.isEmpty) return const SizedBox.shrink();
+  const fallbackColor = Color(0xFFFFB74D);
+  final color = isFallback ? fallbackColor : TraceColors.neonTeal;
 
-    return PolylineLayer(
-      polylines: [
-        // Layer 1 — Base Neon Glow (bottom)
-        Polyline(
-          points: routePoints,
-          color: TraceColors.neonTeal.withValues(alpha: 0.2),
-          strokeWidth: 12.0,
-          strokeCap: StrokeCap.round,
-          strokeJoin: StrokeJoin.round,
-        ),
-        // Layer 2 — Outer Highlight Rim (middle)
-        Polyline(
-          points: routePoints,
-          color: TraceColors.neonTeal.withValues(alpha: 0.5),
-          strokeWidth: 7.0,
-          strokeCap: StrokeCap.round,
-          strokeJoin: StrokeJoin.round,
-        ),
-        // Layer 3 — Inner Solid Core (top)
-        Polyline(
-          points: routePoints,
-          color: TraceColors.neonTeal,
-          strokeWidth: 3.5,
-          strokeCap: StrokeCap.round,
-          strokeJoin: StrokeJoin.round,
-        ),
-      ],
-    );
-  }
+  return [
+    // Layer 1 — Base glow / halo (bottom)
+    PolylineLayer(
+      id: 'route-glow',
+      polylines: [feature],
+      color: Expression.literal(
+        color.withValues(alpha: isFallback ? 0.14 : 0.2),
+      ),
+      width: Expression<num>.literal(isFallback ? 9 : 12),
+    ),
+    // Layer 2 — Outer rim (middle)
+    PolylineLayer(
+      id: 'route-rim',
+      polylines: [feature],
+      color: Expression.literal(
+        color.withValues(alpha: isFallback ? 0.4 : 0.5),
+      ),
+      width: Expression<num>.literal(isFallback ? 5 : 7),
+      dashArray: isFallback
+          ? const Expression<List<num>>.literal([3, 2])
+          : null,
+    ),
+    // Layer 3 — Inner core (top)
+    PolylineLayer(
+      id: 'route-core',
+      polylines: [feature],
+      color: Expression.literal(color),
+      width: Expression<num>.literal(isFallback ? 2.5 : 3.5),
+      dashArray: isFallback
+          ? const Expression<List<num>>.literal([2, 2])
+          : null,
+    ),
+  ];
 }

@@ -20,6 +20,16 @@ class SessionState {
   final List<String> presentMembers;
   final String? username; // 🟢 Add this line
 
+  /// Host: 'host'. Guest: 'pending' | 'approved' | 'rejected' | 'none'.
+  final String participantStatus;
+
+  /// True once the backend has marked the session started.
+  final bool sessionStarted;
+
+  /// Host-side list of participants with approval status. Populated from the
+  /// participants endpoint and kept live by `participant_status` events.
+  final List<Participant> participants;
+
   const SessionState({
     this.session,
     this.status = SessionStatus.idle,
@@ -28,7 +38,12 @@ class SessionState {
     this.errorMessage,
     this.presentMembers = const [],
     this.username, // 🟢 Add this line
+    this.participantStatus = 'none',
+    this.sessionStarted = false,
+    this.participants = const [],
   });
+
+  bool get isApprovedGuest => !isHost && participantStatus == 'approved';
 
   SessionState copyWith({
     Session? session,
@@ -38,6 +53,9 @@ class SessionState {
     String? errorMessage,
     List<String>? presentMembers,
     String? username, // 🟢 Add this parameter
+    String? participantStatus,
+    bool? sessionStarted,
+    List<Participant>? participants,
   }) {
     return SessionState(
       session: session ?? this.session,
@@ -47,6 +65,9 @@ class SessionState {
       errorMessage: errorMessage ?? this.errorMessage,
       presentMembers: presentMembers ?? this.presentMembers,
       username: username ?? this.username, // 🟢 Add this line
+      participantStatus: participantStatus ?? this.participantStatus,
+      sessionStarted: sessionStarted ?? this.sessionStarted,
+      participants: participants ?? this.participants,
     );
   }
 }
@@ -55,6 +76,7 @@ class SessionNotifier extends StateNotifier<SessionState> {
   final ApiService _api;
   final Ref _ref;
   bool _isProcessing = false; // guards against duplicate network calls
+  StreamSubscription<ably.Message>? _channelSub;
 
   SessionNotifier(this._api, this._ref) : super(const SessionState());
 
@@ -107,13 +129,19 @@ class SessionNotifier extends StateNotifier<SessionState> {
     try {
       final id = await _getUuid();
       final data = await _api.createSession(60);
-      final session = Session(code: data['sessionCode'] as String);
+      final session = Session(
+        code: data['sessionCode'] as String,
+        participantStatus: 'approved',
+      );
 
       state = state.copyWith(
         session: session,
         deviceId: id,
         status: SessionStatus.waiting,
         isHost: true,
+        participantStatus: 'host',
+        sessionStarted: false,
+        participants: const [],
       );
       await _initAbly(session.code, id);
     } catch (e) {
@@ -137,11 +165,16 @@ class SessionNotifier extends StateNotifier<SessionState> {
       final id = await _getUuid();
       final session = await _api.joinSession(code, id);
 
+      // Guests enter the waiting room as `pending`; the host must approve
+      // them before they can track, even when rejoining a running session.
       state = state.copyWith(
         session: session,
         deviceId: id,
         status: SessionStatus.waiting,
         isHost: false,
+        participantStatus: session.participantStatus,
+        sessionStarted: session.sessionStarted,
+        participants: const [],
       );
       await _saveActiveSession(code);
       await _initAbly(code, id);
@@ -210,26 +243,179 @@ class SessionNotifier extends StateNotifier<SessionState> {
       }
     });
 
-    ablyService.subscribeToChannelMessages().listen((message) {
-      if (!mounted) return;
-      final data = message.data as Map?;
-      if (message.name == 'session_state') {
-        if (data?['state'] == 'started') {
-          state = state.copyWith(status: SessionStatus.tracking);
-        } else if (data?['state'] == 'ended' && !state.isHost) {
-          // Only guests react to the remote kill signal.
-          // Hosts triggered this themselves via cancelSession().
-          _handleRemoteTermination();
-        }
+    _channelSub?.cancel();
+    _channelSub = ablyService.subscribeToChannelMessages().listen(
+      _onChannelMessage,
+    );
+
+    // Host seeds approval state from the backend (covers requests sent while
+    // this client was not listening).
+    if (state.isHost) {
+      await refreshParticipants();
+    }
+  }
+
+  void _onChannelMessage(ably.Message message) {
+    if (!mounted) return;
+    final data = message.data is Map
+        ? Map<String, dynamic>.from(message.data as Map)
+        : null;
+
+    if (message.name == 'session_state') {
+      final eventState = data?['state'];
+      if (eventState == 'started') {
+        _handleSessionStarted();
+      } else if (eventState == 'ended' && !state.isHost) {
+        // Only guests react to the remote kill signal.
+        // Hosts triggered this themselves via cancelSession().
+        _handleRemoteTermination();
       }
-    });
+      return;
+    }
+
+    if (message.name == 'participant_status' && data != null) {
+      _handleParticipantStatus(data);
+    }
+  }
+
+  void _handleSessionStarted() {
+    if (state.isHost) {
+      if (state.status != SessionStatus.tracking) {
+        state = state.copyWith(
+          sessionStarted: true,
+          status: SessionStatus.tracking,
+        );
+      } else {
+        state = state.copyWith(sessionStarted: true);
+      }
+      return;
+    }
+
+    // Guests only start tracking once the host has approved them.
+    final approved = state.participantStatus == 'approved';
+    state = state.copyWith(
+      sessionStarted: true,
+      status: approved ? SessionStatus.tracking : state.status,
+    );
+  }
+
+  void _handleParticipantStatus(Map<String, dynamic> data) {
+    final deviceId = (data['deviceId'] ?? '').toString();
+    final status = (data['status'] ?? '').toString();
+    final name = (data['name'] ?? '').toString();
+    if (deviceId.isEmpty || status.isEmpty) return;
+
+    if (state.isHost) {
+      _upsertParticipant(
+        deviceId,
+        name: name,
+        status: status,
+        remove: status == 'rejected',
+      );
+      return;
+    }
+
+    // Guest: only events addressed to this device matter.
+    if (deviceId != state.deviceId) return;
+
+    if (status == 'approved') {
+      final started = state.sessionStarted;
+      state = state.copyWith(
+        participantStatus: 'approved',
+        status: started ? SessionStatus.tracking : state.status,
+      );
+    } else if (status == 'rejected') {
+      state = state.copyWith(participantStatus: 'rejected');
+    } else {
+      state = state.copyWith(participantStatus: status);
+    }
+  }
+
+  void _upsertParticipant(
+    String deviceId, {
+    String? name,
+    required String status,
+    bool remove = false,
+  }) {
+    final list = List<Participant>.from(state.participants);
+    final index = list.indexWhere((p) => p.deviceId == deviceId);
+    if (remove) {
+      if (index >= 0) list.removeAt(index);
+    } else if (index >= 0) {
+      final existing = list[index];
+      list[index] = existing.copyWith(
+        name: (name != null && name.isNotEmpty) ? name : existing.name,
+        status: status,
+      );
+    } else {
+      list.add(
+        Participant(deviceId: deviceId, name: name ?? '', status: status),
+      );
+    }
+    state = state.copyWith(participants: list);
+  }
+
+  /// Host-only: fetch the authoritative participant list from the backend.
+  Future<void> refreshParticipants() async {
+    final code = state.session?.code;
+    if (code == null || !state.isHost) return;
+    final data = await _api.getParticipants(code);
+    if (!mounted) return;
+    final raw = data['participants'];
+    if (raw is! List) return;
+    final list = <Participant>[];
+    for (final item in raw) {
+      if (item is Map) {
+        list.add(Participant.fromJson(Map<String, dynamic>.from(item)));
+      }
+    }
+    state = state.copyWith(
+      participants: list,
+      sessionStarted: data['sessionStarted'] == true
+          ? true
+          : state.sessionStarted,
+    );
+  }
+
+  /// Host-only: approve or reject a waiting participant request.
+  Future<bool> approveParticipant(
+    String deviceId, {
+    bool approve = true,
+  }) async {
+    final code = state.session?.code;
+    if (code == null || !state.isHost) return false;
+    final ok = await _api.approveParticipant(code, deviceId, approve: approve);
+    if (!ok || !mounted) return false;
+    _upsertParticipant(
+      deviceId,
+      status: approve ? 'approved' : 'rejected',
+      remove: !approve,
+    );
+    return true;
   }
 
   // ── Community 2 → 3 transition ───────────────────────────────────────────
 
-  void beginTracking() {
-    _ref.read(ablyServiceProvider).publishSessionStarted();
-    state = state.copyWith(status: SessionStatus.tracking);
+  /// Host-only: asks the backend to start the session. The backend stamps
+  /// `started_at` and broadcasts `session_state: started` itself; guests
+  /// only move to tracking from that broadcast once approved.
+  Future<bool> beginTracking() async {
+    final code = state.session?.code;
+    if (code == null || !state.isHost) return false;
+    final ok = await _api.startSession(code);
+    if (!ok || !mounted) {
+      if (mounted) {
+        state = state.copyWith(
+          errorMessage: 'Could not start. Approve a participant first.',
+        );
+      }
+      return false;
+    }
+    state = state.copyWith(
+      sessionStarted: true,
+      status: SessionStatus.tracking,
+    );
+    return true;
   }
 
   // ── Cancel / leave session ────────────────────────────────────────────────
@@ -279,6 +465,8 @@ class SessionNotifier extends StateNotifier<SessionState> {
       await _clearSessionToken(sessionCode);
     }
 
+    await _channelSub?.cancel();
+    _channelSub = null;
     _ref.read(ablyServiceProvider).dispose();
     await _clearActiveSession();
     state = const SessionState();
@@ -291,13 +479,15 @@ class SessionNotifier extends StateNotifier<SessionState> {
     await _stopBackgroundTracking();
     await _clearSessionToken(sessionCode);
     await _clearActiveSession();
+    await _channelSub?.cancel();
+    _channelSub = null;
     _ref.read(ablyServiceProvider).dispose();
     state = const SessionState();
   }
 
-  /// Crash-recovery rejoin: validates the room is still alive then pushes
-  /// straight to tracking. Clears stored code if the room is gone.
-  /// Returns true if rejoin succeeded so the UI can navigate.
+  /// Crash-recovery rejoin: validates the room is still alive. Returns true
+  /// if rejoin succeeded so the UI can navigate to the waiting room — a
+  /// rejoining guest is `pending` again until the host approves them.
   Future<bool> rejoinSession(String code) async {
     state = state.copyWith(status: SessionStatus.loading);
     try {
@@ -307,8 +497,11 @@ class SessionNotifier extends StateNotifier<SessionState> {
       state = state.copyWith(
         session: session,
         deviceId: id,
-        status: SessionStatus.tracking,
+        status: SessionStatus.waiting,
         isHost: false,
+        participantStatus: session.participantStatus,
+        sessionStarted: session.sessionStarted,
+        participants: const [],
       );
       await _initAbly(code, id);
       return true;
@@ -354,6 +547,13 @@ class SessionNotifier extends StateNotifier<SessionState> {
       return 'Session code not found. Check the code and try again.';
     }
     return 'Something went wrong. Please try again.';
+  }
+
+  @override
+  void dispose() {
+    _channelSub?.cancel();
+    _channelSub = null;
+    super.dispose();
   }
 }
 

@@ -93,12 +93,17 @@ class ApiService {
   }
 
   Future<Session> joinSession(String code, String deviceId) async {
+    final displayName = await getDisplayName();
     final response = await _client.post(
       Uri.parse('$_baseUrl/session/join'),
       // A rejoin must present the credential already held for this session,
       // otherwise the backend refuses to rotate another device's token.
       headers: await _headers(code),
-      body: jsonEncode({'code': code, 'deviceId': deviceId}),
+      body: jsonEncode({
+        'code': code,
+        'deviceId': deviceId,
+        'name': displayName,
+      }),
     );
 
     final data = jsonDecode(response.body);
@@ -106,10 +111,78 @@ class ApiService {
     if (response.statusCode == 200) {
       final token = data['token'];
       if (token is String) await _saveSessionToken(code, token);
-      return Session.fromJson(data['session']);
+      final sessionJson = Map<String, dynamic>.from(data['session'] as Map);
+      return Session(
+        code: sessionJson['code'] as String? ?? code,
+        expiresAt: sessionJson['expiresAt'] != null
+            ? DateTime.tryParse(sessionJson['expiresAt'].toString())
+            : null,
+        participantStatus: (data['status'] ?? 'pending').toString(),
+        sessionStarted: data['sessionStarted'] == true,
+      );
     }
 
     throw Exception(data['error'] ?? data['message'] ?? 'Join failed');
+  }
+
+  /// Host-only: approve or reject a participant request.
+  Future<bool> approveParticipant(
+    String code,
+    String deviceId, {
+    bool approve = true,
+  }) async {
+    try {
+      final headers = await _headers(code);
+      if (!headers.containsKey('x-session-token')) return false;
+      final response = await _client.post(
+        Uri.parse('$_baseUrl/session/approve'),
+        headers: headers,
+        body: jsonEncode({
+          'code': code,
+          'deviceId': deviceId,
+          'approve': approve,
+        }),
+      );
+      return response.statusCode == 200;
+    } catch (e) {
+      debugPrint('Approve participant failed: $e');
+      return false;
+    }
+  }
+
+  /// Host-only: start the session after at least one participant is approved.
+  Future<bool> startSession(String code) async {
+    try {
+      final headers = await _headers(code);
+      if (!headers.containsKey('x-session-token')) return false;
+      final response = await _client.post(
+        Uri.parse('$_baseUrl/session/start'),
+        headers: headers,
+        body: jsonEncode({'code': code}),
+      );
+      return response.statusCode == 200;
+    } catch (e) {
+      debugPrint('Start session failed: $e');
+      return false;
+    }
+  }
+
+  /// Host-only: participant list with approval status.
+  Future<Map<String, dynamic>> getParticipants(String code) async {
+    try {
+      final headers = await _headers(code);
+      final response = await _client.get(
+        Uri.parse('$_baseUrl/session/$code/participants'),
+        headers: headers,
+      );
+      if (response.statusCode != 200) {
+        return {'success': false, 'participants': <dynamic>[]};
+      }
+      return Map<String, dynamic>.from(jsonDecode(response.body) as Map);
+    } catch (e) {
+      debugPrint('Get participants failed: $e');
+      return {'success': false, 'participants': <dynamic>[]};
+    }
   }
 
   Future<bool> endSession(String code, String deviceId) async {

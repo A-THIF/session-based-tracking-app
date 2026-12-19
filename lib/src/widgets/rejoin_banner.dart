@@ -2,13 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/session_provider.dart';
 import '../theme/trace_colors.dart';
-import '../views/tracking_screen.dart';
+import '../views/waiting_room_screen.dart';
 
 /// Persistent banner shown on HomeScreen when a saved session code is found
 /// in local storage after a crash or backgrounding.
 ///
-/// Tapping "Rejoin" re-validates the room with the backend and pushes to
-/// TrackingScreen on success, or clears the stale key on failure.
+/// Tapping "Rejoin" re-validates the room with the backend and pushes to the
+/// waiting room: a rejoining guest is pending host approval again, so it must
+/// not jump straight into tracking. Clears the stale key on failure.
 class RejoinBanner extends ConsumerStatefulWidget {
   const RejoinBanner({super.key});
 
@@ -46,7 +47,7 @@ class _RejoinBannerState extends ConsumerState<RejoinBanner> {
     if (success) {
       Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => const TrackingScreen()),
+        MaterialPageRoute(builder: (_) => const WaitingRoomScreen()),
       );
     } else {
       // Room is gone — hide the banner and show a brief message.

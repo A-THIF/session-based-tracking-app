@@ -1,9 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_map/flutter_map.dart';
+import '../models/session_model.dart';
 import '../providers/session_provider.dart';
 import '../providers/tracking_provider.dart';
 import '../providers/map_navigation_provider.dart';
+import '../providers/map_theme_provider.dart';
 import '../services/background_tracking.dart';
 import '../widgets/tracking/map_view_widget.dart';
 import '../widgets/proximity_info_widget.dart';
@@ -22,15 +23,25 @@ class TrackingScreen extends ConsumerStatefulWidget {
 }
 
 class _TrackingScreenState extends ConsumerState<TrackingScreen> {
-  final MapController _mapController = MapController();
   BackgroundTracking? _backgroundTracking;
   bool _backgroundStarted = false;
   DateTime? _lastBackPress;
+
+  /// Pending rejoin requests already surfaced to the host this screen.
+  final Set<String> _shownRequests = {};
 
   @override
   void initState() {
     super.initState();
     Future.microtask(_maybeStartBackgroundService);
+    Future.microtask(_refreshHostParticipants);
+  }
+
+  Future<void> _refreshHostParticipants() async {
+    final session = ref.read(sessionProvider);
+    if (session.isHost && session.status == SessionStatus.tracking) {
+      await ref.read(sessionProvider.notifier).refreshParticipants();
+    }
   }
 
   @override
@@ -57,24 +68,55 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
     }
   }
 
-  void _fitCamera(TrackingData data) {
-    final isOverview =
-        ref.read(mapNavigationProvider).cameraMode == CameraMode.overview;
-    if (!isOverview || !mounted || data.myPos == null || data.peerPos == null) {
-      return;
-    }
-    final points = [data.myPos!, data.peerPos!, ...data.routePoints];
-    _mapController.fitCamera(
-      CameraFit.bounds(
-        bounds: LatLngBounds.fromPoints(points),
-        padding: const EdgeInsets.only(
-          top: 80,
-          bottom: 150,
-          left: 40,
-          right: 40,
+  /// Host-only: ask for approval/denial of a guest who (re)joined mid-session.
+  Future<void> _showApprovalDialog(Participant participant) async {
+    if (!mounted) return;
+    final approved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E293B),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
         ),
+        title: const Text(
+          'Join request',
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800),
+        ),
+        content: Text(
+          '${participant.displayName} wants to join this session.',
+          style: const TextStyle(color: Color(0xFF7A9BC0), fontSize: 13),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text(
+              'Deny',
+              style: TextStyle(color: Colors.redAccent),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text(
+              'Approve',
+              style: TextStyle(color: Color(0xFF00E676)),
+            ),
+          ),
+        ],
       ),
     );
+    if (approved == null) return;
+    final ok = await ref
+        .read(sessionProvider.notifier)
+        .approveParticipant(participant.deviceId, approve: approved);
+    if (!ok && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not update the join request.'),
+          backgroundColor: Color(0xFF1E293B),
+        ),
+      );
+    }
   }
 
   Future<bool> _onWillPop() async {
@@ -139,7 +181,8 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
       }
     });
 
-    // Host intercept: a peer has left the session.
+    // Host intercept: a peer has left the session, and mid-session rejoin
+    // requests waiting for approval.
     ref.listen<SessionState>(sessionProvider, (previous, next) {
       if (!next.isHost) return;
       final prev = previous?.presentMembers ?? [];
@@ -152,6 +195,11 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
             duration: Duration(seconds: 3),
           ),
         );
+      }
+      for (final p in next.participants) {
+        if (p.isPending && _shownRequests.add(p.deviceId)) {
+          _showApprovalDialog(p);
+        }
       }
     });
 
@@ -186,15 +234,13 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
             const Scaffold(body: Center(child: CircularProgressIndicator())),
         error: (err, _) => Scaffold(body: Center(child: Text('Error: $err'))),
         data: (data) {
-          WidgetsBinding.instance.addPostFrameCallback((_) => _fitCamera(data));
-
+          final theme = ref.watch(mapThemeProvider);
           return Scaffold(
             backgroundColor: const Color(0xFF0F172A),
             body: Stack(
               children: [
                 // 1. MAP
                 MapViewWidget(
-                  mapController: _mapController,
                   myPos: data.myPos,
                   peerPos: data.peerPos,
                   myHeading: data.myHeading,
@@ -202,13 +248,14 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                   mySpeedKmh: data.mySpeedKmh,
                   peerSpeedKmh: data.peerSpeedKmh,
                   routePoints: data.routePoints,
+                  routeIsFallback: data.isRouteFallback,
                   peerTimeout: data.isPeerTimeout,
                   isGpsLost: data.isGpsLost,
                   myUsername: session.username ?? 'Me',
                   peerName: peerName,
                   onGesture: () => ref
                       .read(mapNavigationProvider.notifier)
-                      .resetToOverview(),
+                      .resetToOverview(byGesture: true),
                 ),
 
                 // 2. PROXIMITY CARD
@@ -292,6 +339,73 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                   right: 16,
                   child: RecenterFab(),
                 ),
+
+                // 4b. MAP THEME TOGGLE — dark/light Geoapify style
+                Positioned(
+                  top: 112,
+                  right: 16,
+                  child: GestureDetector(
+                    onTap: () => ref.read(mapThemeProvider.notifier).toggle(),
+                    child: Container(
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1E293B),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: TraceColors.neonTeal.withValues(alpha: 0.4),
+                        ),
+                      ),
+                      child: Icon(
+                        theme == MapTheme.dark
+                            ? Icons.light_mode_rounded
+                            : Icons.dark_mode_rounded,
+                        color: TraceColors.neonTeal,
+                        size: 22,
+                      ),
+                    ),
+                  ),
+                ),
+
+                // 4c. ROUTE FALLBACK NOTICE — visible when the line is only
+                // a straight-line estimate, so it is never mistaken for a road.
+                if (data.isRouteFallback && data.routePoints.isNotEmpty)
+                  Positioned(
+                    top: 116,
+                    left: 16,
+                    right: 76,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1E293B),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: const Color(0xFFFFB74D).withValues(alpha: 0.6),
+                        ),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.warning_amber_rounded,
+                              color: Color(0xFFFFB74D), size: 16),
+                          SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              'Road route unavailable — showing straight-line estimate',
+                              style: TextStyle(
+                                color: Color(0xFFFFB74D),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
 
                 // 5. ROLE-BASED SESSION BUTTON — always above overlay
                 Positioned(

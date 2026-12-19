@@ -27,6 +27,24 @@ class _Recorder {
           'success': true,
           'session': {'code': 'ABC123', 'id': 1},
           'token': 'guest-token',
+          'status': 'pending',
+          'sessionStarted': true,
+        }),
+        200,
+      );
+    }
+    if (path.endsWith('/session/approve') || path.endsWith('/session/start')) {
+      return http.Response(jsonEncode({'success': true}), 200);
+    }
+    if (path.endsWith('/participants')) {
+      return http.Response(
+        jsonEncode({
+          'success': true,
+          'sessionStarted': true,
+          'participants': [
+            {'deviceId': 'd-1', 'name': 'Asha', 'status': 'pending'},
+            {'deviceId': 'd-2', 'name': 'Ravi', 'status': 'approved'},
+          ],
         }),
         200,
       );
@@ -82,7 +100,33 @@ void main() {
     final session = await api.joinSession('ABC123', 'device-1');
 
     expect(session.code, 'ABC123');
+    expect(session.participantStatus, 'pending');
+    expect(session.sessionStarted, isTrue);
     expect(await api.getSessionToken('ABC123'), 'guest-token');
+  });
+
+  test('host approval endpoints send the credential', () async {
+    await api.joinSession('ABC123', 'device-1');
+    recorder.requests.clear();
+
+    expect(await api.approveParticipant('ABC123', 'd-1'), isTrue);
+    final approveReq = recorder.requestTo('/session/approve');
+    expect(approveReq.headers['x-session-token'], 'guest-token');
+    expect(jsonDecode(approveReq.body)['approve'], isTrue);
+
+    expect(await api.startSession('ABC123'), isTrue);
+    expect(
+      recorder.requestTo('/session/start').headers['x-session-token'],
+      'guest-token',
+    );
+
+    final participants = await api.getParticipants('ABC123');
+    expect(participants['sessionStarted'], isTrue);
+    expect((participants['participants'] as List), hasLength(2));
+    expect(
+      recorder.requestTo('/ABC123/participants').headers['x-session-token'],
+      'guest-token',
+    );
   });
 
   test('ending a session sends the credential and then drops it', () async {

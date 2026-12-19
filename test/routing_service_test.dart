@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:session_based_tracking_app/src/services/routing_service.dart';
 
 const _start = LatLng(12.90, 80.20);
@@ -27,6 +28,12 @@ RoutingService serviceReturning(
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
   group('routing response parsing', () {
     test('reads provider points, distance and duration', () {
       final route = RoadRoute.tryParse({
@@ -92,6 +99,34 @@ void main() {
       expect(route.distanceMeters, greaterThan(1000));
       expect(route.durationSeconds, greaterThan(0));
     });
+
+    test('preserves the backend provider and fallback flag', () {
+      final road = RoadRoute.tryParse({
+        'provider': 'ors',
+        'isFallback': false,
+        'points': [
+          {'latitude': 12.90, 'longitude': 80.20},
+          {'latitude': 13.05, 'longitude': 80.30},
+        ],
+        'distanceMeters': 15000,
+        'durationSeconds': 1200,
+      }, _start, _end);
+      expect(road!.provider, 'ors');
+      expect(road.isFallback, isFalse);
+
+      final fallback = RoadRoute.tryParse({
+        'provider': 'fallback',
+        'isFallback': true,
+        'points': [
+          {'latitude': 12.90, 'longitude': 80.20},
+          {'latitude': 13.05, 'longitude': 80.30},
+        ],
+        'distanceMeters': 15000,
+        'durationSeconds': 1200,
+      }, _start, _end);
+      expect(fallback!.provider, 'fallback');
+      expect(fallback.isFallback, isTrue);
+    });
   });
 
   group('getWaterfallRoute', () {
@@ -118,6 +153,39 @@ void main() {
       expect(requested!.queryParameters['endLng'], '80.3');
       expect(route.distanceMeters, 15000);
       expect(route.points, hasLength(2));
+    });
+
+    test('sends session credential, session code, device and mode', () async {
+      SharedPreferences.setMockInitialValues({
+        'session_token_ABC123': 'route-token',
+      });
+      http.Request? captured;
+      final service = serviceReturning(
+        200,
+        {
+          'points': [
+            {'latitude': 12.90, 'longitude': 80.20},
+            {'latitude': 13.05, 'longitude': 80.30},
+          ],
+          'distanceMeters': 15000,
+          'durationSeconds': 1200,
+        },
+        onRequest: (request) => captured = request,
+      );
+
+      await service.getWaterfallRoute(
+        _start,
+        _end,
+        sessionCode: 'ABC123',
+        deviceId: 'device-1',
+        mode: 'driving',
+      );
+
+      expect(captured, isNotNull);
+      expect(captured!.headers['x-session-token'], 'route-token');
+      expect(captured!.url.queryParameters['sessionCode'], 'ABC123');
+      expect(captured!.url.queryParameters['deviceId'], 'device-1');
+      expect(captured!.url.queryParameters['mode'], 'driving');
     });
 
     test('non-200 responses fall back to a straight line', () async {

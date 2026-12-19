@@ -36,7 +36,8 @@ class _WaitingRoomScreenState extends ConsumerState<WaitingRoomScreen> {
     final isHost = session.isHost;
     final code = session.session?.code ?? '------';
     final members = session.presentMembers;
-    final hasPeer = members.isNotEmpty;
+    final approved = session.participants.where((p) => p.isApproved).toList();
+    final hasApprovedPeer = approved.isNotEmpty;
 
     ref.listen<SessionState>(sessionProvider, (previous, next) {
       if (next.status == SessionStatus.tracking) {
@@ -156,19 +157,34 @@ class _WaitingRoomScreenState extends ConsumerState<WaitingRoomScreen> {
 
               const SizedBox(height: 28),
 
-              // ── Presence status (extracted widgets) ────────────────────
-              if (isHost)
-                HostMemberSection(members: members)
-              else
+              // ── Approval / presence status ─────────────────────────────
+              if (isHost) ...[
+                HostApprovalSection(
+                  participants: session.participants,
+                  onApprove: (deviceId) => ref
+                      .read(sessionProvider.notifier)
+                      .approveParticipant(deviceId),
+                  onReject: (deviceId) => ref
+                      .read(sessionProvider.notifier)
+                      .approveParticipant(deviceId, approve: false),
+                ),
+                if (members.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  HostMemberSection(members: members),
+                ],
+              ] else ...[
+                GuestApprovalBanner(status: session.participantStatus),
+                const SizedBox(height: 16),
                 GuestStatusSection(members: members),
+              ],
 
               const SizedBox(height: 28),
 
               // ── Host: START TRACKING button ────────────────────────────
               if (isHost)
                 StartTrackingButton(
-                  hasPeer: hasPeer,
-                  onTap: hasPeer
+                  hasPeer: hasApprovedPeer,
+                  onTap: hasApprovedPeer
                       ? () => ref.read(sessionProvider.notifier).beginTracking()
                       : null,
                 ),
