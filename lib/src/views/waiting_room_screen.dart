@@ -11,6 +11,8 @@ import '../widgets/radar_animation_widget.dart';
 import '../widgets/presence_status_widgets.dart';
 import '../widgets/session_code_card.dart';
 import '../widgets/start_tracking_button.dart';
+import '../widgets/participant_management_panel.dart';
+import '../services/notification_service.dart';
 import 'tracking_screen.dart';
 
 class WaitingRoomScreen extends ConsumerStatefulWidget {
@@ -39,7 +41,50 @@ class _WaitingRoomScreenState extends ConsumerState<WaitingRoomScreen> {
     final approved = session.participants.where((p) => p.isApproved).toList();
     final hasApprovedPeer = approved.isNotEmpty;
 
+    // Listen for participant events and show notifications
     ref.listen<SessionState>(sessionProvider, (previous, next) {
+      final notificationService = ref.read(notificationServiceProvider);
+      
+      // Participant status changes
+      if (previous?.participantStatus != next.participantStatus) {
+        if (!next.isHost) {
+          // Guest status changes
+          notificationService.showApprovalNotification(
+            context: context,
+            isApproved: next.participantStatus == 'approved',
+          );
+        }
+      }
+
+      // Participant join notifications for host
+      if (next.isHost) {
+        final prevParticipants = previous?.participants ?? [];
+        final currParticipants = next.participants;
+        
+        // Check for new participants
+        for (final curr in currParticipants) {
+          if (!prevParticipants.any((p) => p.deviceId == curr.deviceId)) {
+            if (curr.status == 'pending') {
+              notificationService.showJoinNotification(
+                context: context,
+                participantName: curr.displayName,
+              );
+            }
+          }
+        }
+
+        // Check for participants who left
+        for (final prev in prevParticipants) {
+          if (!currParticipants.any((p) => p.deviceId == prev.deviceId)) {
+            notificationService.showLeaveNotification(
+              context: context,
+              participantName: prev.displayName,
+            );
+          }
+        }
+      }
+
+      // Navigation and session termination
       if (next.status == SessionStatus.tracking) {
         if (!_hasNavigated) {
           _hasNavigated = true;
@@ -157,26 +202,16 @@ class _WaitingRoomScreenState extends ConsumerState<WaitingRoomScreen> {
 
               const SizedBox(height: 28),
 
-              // ── Approval / presence status ─────────────────────────────
-              if (isHost) ...[
-                HostApprovalSection(
-                  participants: session.participants,
-                  onApprove: (deviceId) => ref
-                      .read(sessionProvider.notifier)
-                      .approveParticipant(deviceId),
-                  onReject: (deviceId) => ref
-                      .read(sessionProvider.notifier)
-                      .approveParticipant(deviceId, approve: false),
-                ),
-                if (members.isNotEmpty) ...[
-                  const SizedBox(height: 16),
-                  HostMemberSection(members: members),
-                ],
-              ] else ...[
-                GuestApprovalBanner(status: session.participantStatus),
-                const SizedBox(height: 16),
-                GuestStatusSection(members: members),
-              ],
+              // ── Participant management ───────────────────────────────
+              ParticipantManagementPanel(
+                participants: session.participants,
+                presentMembers: members,
+                isHost: isHost,
+                onParticipantAction: (deviceId, approve) => ref
+                    .read(sessionProvider.notifier)
+                    .approveParticipant(deviceId, approve: approve),
+                isCompact: false,
+              ),
 
               const SizedBox(height: 28),
 

@@ -250,6 +250,59 @@ class ApiService {
     }
   }
 
+  // --- Participant Lifecycle -------------------------------------------------
+
+  /// Explicitly leave the session as a participant.
+  Future<bool> leaveSession(String code, String deviceId) async {
+    try {
+      final headers = await _headers(code);
+      if (!headers.containsKey('x-session-token')) return false;
+      
+      final response = await _client.post(
+        Uri.parse('$_baseUrl/session/leave'),
+        headers: headers,
+        body: jsonEncode({
+          'code': code,
+          'deviceId': deviceId,
+        }),
+      );
+      
+      if (response.statusCode == 200) {
+        await clearSessionToken(code);
+        return true;
+      }
+      return false;
+    } catch (e) {
+      debugPrint('Leave session failed: $e');
+      return false;
+    }
+  }
+
+  /// Reconnect to session after temporary disconnect.
+  Future<Map<String, dynamic>> reconnectSession(String code, String deviceId) async {
+    try {
+      final headers = await _headers(code);
+      if (!headers.containsKey('x-session-token')) {
+        return {'success': false, 'error': 'No session token'};
+      }
+      
+      final response = await _client.post(
+        Uri.parse('$_baseUrl/session/reconnect'),
+        headers: headers,
+        body: jsonEncode({
+          'code': code,
+          'deviceId': deviceId,
+        }),
+      );
+      
+      final data = jsonDecode(response.body);
+      return data;
+    } catch (e) {
+      debugPrint('Reconnect session failed: $e');
+      return {'success': false, 'error': 'Reconnection failed'};
+    }
+  }
+
   // --- Utility & Logging ---------------------------------------------------
 
   Future<void> sendRemoteLog(

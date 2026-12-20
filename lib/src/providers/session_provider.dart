@@ -9,7 +9,7 @@ import '../services/api_service.dart';
 import '../services/ably_service.dart';
 import '../services/background_tracking.dart';
 
-enum SessionStatus { idle, loading, waiting, tracking, error, terminated }
+enum SessionStatus { idle, loading, waiting, tracking, error, terminated, disconnected }
 
 class SessionState {
   final Session? session;
@@ -20,7 +20,7 @@ class SessionState {
   final List<String> presentMembers;
   final String? username; // 🟢 Add this line
 
-  /// Host: 'host'. Guest: 'pending' | 'approved' | 'rejected' | 'none'.
+  /// Host: 'host'. Guest: 'pending' | 'approved' | 'rejected' | 'left' | 'disconnected' | 'none'.
   final String participantStatus;
 
   /// True once the backend has marked the session started.
@@ -472,10 +472,40 @@ class SessionNotifier extends StateNotifier<SessionState> {
     state = const SessionState();
   }
 
-  /// Guest path: quietly drops local connection without touching the backend.
+  /// Guest path: explicitly leaves the session and notifies the backend.
   /// The session stays alive for the host.
   Future<void> leaveSession() async {
     final sessionCode = state.session?.code;
+    final deviceId = state.deviceId;
+    
+    if (sessionCode == null || deviceId == null) {
+      // Fallback to local cleanup if we don't have session info
+      await _stopBackgroundTracking();
+      await _clearSessionToken(sessionCode);
+      await _clearActiveSession();
+      await _channelSub?.cancel();
+      _channelSub = null;
+      _ref.read(ablyServiceProvider).dispose();
+      state = const SessionState();
+      return;
+    }
+
+    try {
+      // Notify the backend about the explicit leave
+      final success = await _api.leaveSession(sessionCode, deviceId);
+      if (success) {
+        // Update local state to reflect the leave
+        state = state.copyWith(
+          participantStatus: 'left',
+          status: SessionStatus.idle,
+        );
+      }
+    } catch (e) {
+      debugPrint('[Session] leaveSession backend call failed: $e');
+      // Continue with local cleanup even if backend call fails
+    }
+
+    // Always clean up local state
     await _stopBackgroundTracking();
     await _clearSessionToken(sessionCode);
     await _clearActiveSession();
@@ -483,6 +513,79 @@ class SessionNotifier extends StateNotifier<SessionState> {
     _channelSub = null;
     _ref.read(ablyServiceProvider).dispose();
     state = const SessionState();
+  }
+
+  /// Reconnect after temporary disconnect: preserves approval status.
+  /// Returns true if rejoin succeeded.
+  Future<bool> reconnectSession() async {
+    final sessionCode = state.session?.code;
+    if (sessionCode == null) return false;
+    
+    state = state.copyWith(status: SessionStatus.loading);
+    try {
+      final deviceId = state.deviceId ?? await _getUuid();
+      
+      // First try to reconnect (preserves approval status)
+      try {
+        final reconnectData = await _api.reconnectSession(sessionCode, deviceId);
+        if (reconnectData['success'] == true) {
+          // Reconnection successful - restore previous status
+          state = state.copyWith(
+            session: state.session?.copyWith(
+              participantStatus: reconnectData['status'] as String,
+            ),
+            deviceId: deviceId,
+            status: SessionStatus.waiting,
+            isHost: false,
+            participantStatus: reconnectData['status'] as String,
+            sessionStarted: state.sessionStarted,
+            participants: const [],
+          );
+          await _initAbly(sessionCode, deviceId);
+          return true;
+        }
+      } catch (e) {
+        debugPrint('[Session] reconnectSession failed: $e');
+        // Fall back to regular join if reconnection fails
+      }
+
+      // Fallback to regular join if reconnection fails
+      final session = await _api.joinSession(sessionCode, deviceId);
+      state = state.copyWith(
+        session: session,
+        deviceId: deviceId,
+        status: SessionStatus.waiting,
+        isHost: false,
+        participantStatus: session.participantStatus,
+        sessionStarted: session.sessionStarted,
+        participants: const [],
+      );
+      await _initAbly(sessionCode, deviceId);
+      return true;
+    } catch (e) {
+      // Room is gone — clear stale key and drop back to idle.
+      await _clearSessionToken(sessionCode);
+      await _clearActiveSession();
+      state = state.copyWith(
+        status: SessionStatus.idle,
+        errorMessage: _friendlyError(e.toString()),
+      );
+      return false;
+    }
+  }
+
+  /// Handle network disconnect events
+  void _handleDisconnect() {
+    if (!state.isHost) {
+      state = state.copyWith(status: SessionStatus.disconnected);
+    }
+  }
+
+  /// Handle network reconnect events
+  void _handleReconnect() {
+    if (!state.isHost) {
+      state = state.copyWith(status: SessionStatus.waiting);
+    }
   }
 
   /// Crash-recovery rejoin: validates the room is still alive. Returns true

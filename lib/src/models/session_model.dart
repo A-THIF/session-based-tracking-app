@@ -19,6 +19,20 @@ class Session {
 
   bool get isApproved => participantStatus == 'approved';
 
+  Session copyWith({
+    String? code,
+    DateTime? expiresAt,
+    String? participantStatus,
+    bool? sessionStarted,
+  }) {
+    return Session(
+      code: code ?? this.code,
+      expiresAt: expiresAt ?? this.expiresAt,
+      participantStatus: participantStatus ?? this.participantStatus,
+      sessionStarted: sessionStarted ?? this.sessionStarted,
+    );
+  }
+
   factory Session.fromJson(Map<String, dynamic> json) {
     // Support both camelCase ('expiresAt' from createSession)
     // and snake_case ('expires_at' from DB row passthrough).
@@ -36,7 +50,7 @@ class Session {
 class Participant {
   final String deviceId;
   final String name;
-  final String status; // pending | approved
+  final String status; // pending | approved | rejected | left | disconnected
 
   const Participant({
     required this.deviceId,
@@ -48,6 +62,11 @@ class Participant {
 
   bool get isPending => status == 'pending';
   bool get isApproved => status == 'approved';
+  bool get isRejected => status == 'rejected';
+  bool get isLeft => status == 'left';
+  bool get isDisconnected => status == 'disconnected';
+  bool get isActive => isApproved || isPending;
+  bool get isInactive => isLeft || isDisconnected || isRejected;
 
   Participant copyWith({String? name, String? status}) => Participant(
     deviceId: deviceId,

@@ -145,7 +145,13 @@ class AblyService {
   }
 
   void subscribeToPresence(Function(ably.PresenceMessage) callback) {
-    _channel?.presence.subscribe().listen(callback);
+    _channel?.presence.subscribe().listen((message) {
+      // Handle disconnect events
+      if (message.action == ably.PresenceAction.leave || message.action == ably.PresenceAction.absent) {
+        // Could trigger frontend disconnect handling
+      }
+      callback(message);
+    });
   }
 
   Future<List<ably.PresenceMessage>> getPresentMembers() async {

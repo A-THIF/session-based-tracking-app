@@ -6,11 +6,13 @@ import '../providers/tracking_provider.dart';
 import '../providers/map_navigation_provider.dart';
 import '../providers/map_theme_provider.dart';
 import '../services/background_tracking.dart';
+import '../services/notification_service.dart';
 import '../widgets/tracking/map_view_widget.dart';
 import '../widgets/proximity_info_widget.dart';
 import '../widgets/recenter_fab.dart';
 import '../widgets/end_session_button.dart';
 import '../widgets/leave_session_button.dart';
+import '../widgets/participant_management_panel.dart';
 import '../theme/trace_colors.dart';
 import '../theme/trace_typography.dart';
 import 'spotlight_screen.dart';
@@ -119,6 +121,70 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
     }
   }
 
+  /// Shows the participant management panel as a bottom sheet.
+  void _showParticipantManagementPanel(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF0F172A),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (context) => DraggableScrollableSheet(
+        initialChildSize: 0.7,
+        minChildSize: 0.5,
+        maxChildSize: 0.9,
+        expand: false,
+        builder: (context, scrollController) {
+          return Container(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    const Text(
+                      'Participants',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      onPressed: () => Navigator.pop(context),
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        color: Color(0xFF7A9BC0),
+                        size: 24,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Expanded(
+                  child: SingleChildScrollView(
+                    controller: scrollController,
+                    child: ParticipantManagementPanel(
+                      participants: ref.read(sessionProvider).participants,
+                      presentMembers: ref.read(sessionProvider).presentMembers,
+                      isHost: ref.read(sessionProvider).isHost,
+                      onParticipantAction: (deviceId, approve) {
+                        ref.read(sessionProvider.notifier).approveParticipant(deviceId, approve: approve);
+                      },
+                      isCompact: true,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<bool> _onWillPop() async {
     final now = DateTime.now();
     if (_lastBackPress == null ||
@@ -181,24 +247,65 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
       }
     });
 
-    // Host intercept: a peer has left the session, and mid-session rejoin
-    // requests waiting for approval.
+    // Listen for participant events and show notifications
     ref.listen<SessionState>(sessionProvider, (previous, next) {
-      if (!next.isHost) return;
-      final prev = previous?.presentMembers ?? [];
-      final curr = next.presentMembers;
-      if (curr.length < prev.length && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('A guest has left the session.'),
-            backgroundColor: Color(0xFF1E293B),
-            duration: Duration(seconds: 3),
-          ),
+      final notificationService = ref.read(notificationServiceProvider);
+      
+      // Participant status changes for guests
+      if (!next.isHost && previous?.participantStatus != next.participantStatus) {
+        notificationService.showApprovalNotification(
+          context: context,
+          isApproved: next.participantStatus == 'approved',
         );
       }
-      for (final p in next.participants) {
-        if (p.isPending && _shownRequests.add(p.deviceId)) {
-          _showApprovalDialog(p);
+
+      // Host notifications for participant events
+      if (next.isHost) {
+        final prevParticipants = previous?.participants ?? [];
+        final currParticipants = next.participants;
+        final prevMembers = previous?.presentMembers ?? [];
+        final currMembers = next.presentMembers;
+
+        // Check for new participants
+        for (final curr in currParticipants) {
+          if (!prevParticipants.any((p) => p.deviceId == curr.deviceId)) {
+            if (curr.status == 'pending') {
+              notificationService.showJoinNotification(
+                context: context,
+                participantName: curr.displayName,
+              );
+            } else if (curr.status == 'approved') {
+              notificationService.showRejoinNotification(
+                context: context,
+                participantName: curr.displayName,
+              );
+            }
+          }
+        }
+
+        // Check for participants who left
+        for (final prev in prevParticipants) {
+          if (!currParticipants.any((p) => p.deviceId == prev.deviceId)) {
+            notificationService.showLeaveNotification(
+              context: context,
+              participantName: prev.displayName,
+            );
+          }
+        }
+
+        // Check for member disconnections
+        if (currMembers.length < prevMembers.length && mounted) {
+          notificationService.showLeaveNotification(
+            context: context,
+            participantName: 'A participant',
+          );
+        }
+
+        // Show approval dialogs for pending requests
+        for (final p in next.participants) {
+          if (p.isPending && _shownRequests.add(p.deviceId)) {
+            _showApprovalDialog(p);
+          }
         }
       }
     });
@@ -414,6 +521,23 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                   child: session.isHost
                       ? const EndSessionButton()
                       : const LeaveSessionButton(),
+                ),
+
+                // 5b. PARTICIPANT MANAGEMENT BUTTON — always above overlay
+                Positioned(
+                  top: 52,
+                  right: 76,
+                  child: FloatingActionButton.small(
+                    onPressed: () {
+                      _showParticipantManagementPanel(context);
+                    },
+                    backgroundColor: const Color(0xFF1E293B),
+                    foregroundColor: const Color(0xFF4ECDC4),
+                    child: const Icon(
+                      Icons.people_alt_rounded,
+                      size: 16,
+                    ),
+                  ),
                 ),
 
                 // 6. WAITING UI
