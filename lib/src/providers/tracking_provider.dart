@@ -154,7 +154,11 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
     // cancels its GPS stream, timers and Ably listener so nothing keeps
     // publishing while the UI is still unwinding.
     ref.listen<SessionState>(sessionProvider, (previous, next) {
-      if (next.status != SessionStatus.tracking) {
+      // A transient Ably disconnect is not a teardown: keep the GPS/Ably
+      // publisher alive so publishing resumes when the connection returns.
+      if (next.status != SessionStatus.tracking &&
+          next.status != SessionStatus.disconnected &&
+          next.status != SessionStatus.loading) {
         _stopTrackingResources();
       }
     });

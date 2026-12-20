@@ -5,16 +5,17 @@ import '../providers/session_provider.dart';
 import '../providers/tracking_provider.dart';
 import '../providers/map_navigation_provider.dart';
 import '../providers/map_theme_provider.dart';
+import '../services/api_service.dart';
 import '../services/background_tracking.dart';
 import '../services/notification_service.dart';
 import '../widgets/tracking/map_view_widget.dart';
+import '../widgets/tracking/tracking_status_banners.dart';
 import '../widgets/proximity_info_widget.dart';
 import '../widgets/recenter_fab.dart';
 import '../widgets/end_session_button.dart';
 import '../widgets/leave_session_button.dart';
 import '../widgets/participant_management_panel.dart';
 import '../theme/trace_colors.dart';
-import '../theme/trace_typography.dart';
 import 'spotlight_screen.dart';
 import '../config/constants.dart';
 
@@ -54,64 +55,47 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
     super.dispose();
   }
 
-  void _maybeStartBackgroundService() {
+  Future<void> _maybeStartBackgroundService() async {
     final session = ref.read(sessionProvider);
-    if (session.status == SessionStatus.tracking &&
-        session.deviceId != null &&
-        session.session != null &&
-        !_backgroundStarted) {
-      _backgroundStarted = true;
-      _backgroundTracking = ref.read(backgroundTrackingProvider);
-      _backgroundTracking!.start(
-        sessionCode: session.session!.code,
-        deviceId: session.deviceId!,
-        backendUrl: AppConfig.baseUrl, // 🟢 Use the actual config
-      );
+    if (session.status != SessionStatus.tracking ||
+        session.deviceId == null ||
+        session.session == null ||
+        _backgroundStarted) {
+      return;
     }
+    _backgroundStarted = true;
+    final code = session.session!.code;
+    final deviceId = session.deviceId!;
+    final token = await ApiService().getSessionToken(code);
+    if (!mounted) {
+      _backgroundStarted = false;
+      return;
+    }
+    final current = ref.read(sessionProvider);
+    if (current.status != SessionStatus.tracking) {
+      _backgroundStarted = false;
+      return;
+    }
+    _backgroundTracking = ref.read(backgroundTrackingProvider);
+    await _backgroundTracking!.start(
+      sessionCode: code,
+      deviceId: deviceId,
+      backendUrl: AppConfig.baseUrl,
+      sessionToken: token,
+    );
   }
 
   /// Host-only: ask for approval/denial of a guest who (re)joined mid-session.
   Future<void> _showApprovalDialog(Participant participant) async {
     if (!mounted) return;
-    final approved = await showDialog<bool>(
+    if (ref.read(sessionProvider).isApproving(participant.deviceId)) return;
+
+    final ok = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E293B),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-        ),
-        title: const Text(
-          'Join request',
-          style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800),
-        ),
-        content: Text(
-          '${participant.displayName} wants to join this session.',
-          style: const TextStyle(color: Color(0xFF7A9BC0), fontSize: 13),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text(
-              'Deny',
-              style: TextStyle(color: Colors.redAccent),
-            ),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Approve',
-              style: TextStyle(color: Color(0xFF00E676)),
-            ),
-          ),
-        ],
-      ),
+      builder: (_) => ParticipantApprovalDialog(participant: participant),
     );
-    if (approved == null) return;
-    final ok = await ref
-        .read(sessionProvider.notifier)
-        .approveParticipant(participant.deviceId, approve: approved);
-    if (!ok && mounted) {
+    if (ok == false && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Could not update the join request.'),
@@ -123,61 +107,20 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
 
   /// Shows the participant management panel as a bottom sheet.
   void _showParticipantManagementPanel(BuildContext context) {
-    showModalBottomSheet(
+    showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF0F172A),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (context) => DraggableScrollableSheet(
-        initialChildSize: 0.7,
-        minChildSize: 0.5,
-        maxChildSize: 0.9,
-        expand: false,
-        builder: (context, scrollController) {
-          return Container(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    const Text(
-                      'Participants',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 20,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1,
-                      ),
-                    ),
-                    const Spacer(),
-                    IconButton(
-                      onPressed: () => Navigator.pop(context),
-                      icon: const Icon(
-                        Icons.close_rounded,
-                        color: Color(0xFF7A9BC0),
-                        size: 24,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                Expanded(
-                  child: SingleChildScrollView(
-                    controller: scrollController,
-                    child: ParticipantManagementPanel(
-                      participants: ref.read(sessionProvider).participants,
-                      presentMembers: ref.read(sessionProvider).presentMembers,
-                      isHost: ref.read(sessionProvider).isHost,
-                      onParticipantAction: (deviceId, approve) {
-                        ref.read(sessionProvider.notifier).approveParticipant(deviceId, approve: approve);
-                      },
-                      isCompact: true,
-                    ),
-                  ),
-                ),
-              ],
+      builder: (sheetContext) => ParticipantManagementSheet(
+        onActionError: () {
+          if (!mounted) return;
+          ScaffoldMessenger.of(this.context).showSnackBar(
+            const SnackBar(
+              content: Text('Could not update the participant status.'),
+              backgroundColor: Color(0xFF1E293B),
             ),
           );
         },
@@ -251,30 +194,95 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
     ref.listen<SessionState>(sessionProvider, (previous, next) {
       final notificationService = ref.read(notificationServiceProvider);
       
-      // Participant status changes for guests
-      if (!next.isHost && previous?.participantStatus != next.participantStatus) {
-        notificationService.showApprovalNotification(
+      // Connection-state transitions: distinct offline / back-online notices.
+      if (previous != null &&
+          next.session != null &&
+          next.status != SessionStatus.terminated) {
+        if (previous.status != SessionStatus.disconnected &&
+            next.status == SessionStatus.disconnected) {
+          notificationService.showNetworkNotification(
+            context: context,
+            isConnected: false,
+          );
+        } else if (previous.status == SessionStatus.disconnected &&
+            (next.status == SessionStatus.tracking ||
+                next.status == SessionStatus.waiting)) {
+          notificationService.showNetworkNotification(
+            context: context,
+            isConnected: true,
+          );
+        }
+      }
+
+      // Participant status changes for guests (distinct messages per status)
+      if (!next.isHost &&
+          previous?.participantStatus != next.participantStatus &&
+          next.status != SessionStatus.terminated) {
+        notificationService.showGuestStatusNotification(
           context: context,
-          isApproved: next.participantStatus == 'approved',
+          status: next.participantStatus,
         );
+      }
+
+      // Surface connection / token upgrade / lifecycle errors explicitly
+      if (next.errorMessage != null &&
+          next.errorMessage != previous?.errorMessage &&
+          mounted) {
+        notificationService.showErrorNotification(
+          context: context,
+          message: next.errorMessage!,
+        );
+        ref.read(sessionProvider.notifier).clearError();
       }
 
       // Host notifications for participant events
       if (next.isHost) {
         final prevParticipants = previous?.participants ?? [];
         final currParticipants = next.participants;
-        final prevMembers = previous?.presentMembers ?? [];
-        final currMembers = next.presentMembers;
 
-        // Check for new participants
+        // Allow a guest who left and later re-joins (now pending again) to
+        // surface a fresh join request dialog.
+        _shownRequests.removeWhere(
+          (id) => !currParticipants.any((p) => p.deviceId == id && p.isPending),
+        );
+
         for (final curr in currParticipants) {
-          if (!prevParticipants.any((p) => p.deviceId == curr.deviceId)) {
-            if (curr.status == 'pending') {
-              notificationService.showJoinNotification(
+          Participant? prev;
+          for (final p in prevParticipants) {
+            if (p.deviceId == curr.deviceId) {
+              prev = p;
+              break;
+            }
+          }
+
+          final becamePending =
+              curr.isPending && (prev == null || !prev.isPending);
+          if (becamePending) {
+            notificationService.showJoinNotification(
+              context: context,
+              participantName: curr.displayName,
+            );
+            if (_shownRequests.add(curr.deviceId)) {
+              _showApprovalDialog(curr);
+            }
+          } else if (prev == null && curr.isApproved) {
+            notificationService.showRejoinNotification(
+              context: context,
+              participantName: curr.displayName,
+            );
+          } else if (prev != null && prev.status != curr.status) {
+            if (curr.status == 'disconnected') {
+              notificationService.showDisconnectNotification(
                 context: context,
                 participantName: curr.displayName,
               );
-            } else if (curr.status == 'approved') {
+            } else if (curr.status == 'left') {
+              notificationService.showLeaveNotification(
+                context: context,
+                participantName: curr.displayName,
+              );
+            } else if (curr.status == 'approved' &&
+                prev.status == 'disconnected') {
               notificationService.showRejoinNotification(
                 context: context,
                 participantName: curr.displayName,
@@ -283,28 +291,15 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
           }
         }
 
-        // Check for participants who left
+        // A pending request rejected/denied disappears from the list; that is
+        // not a participant "leaving", so only notify for non-pending removals.
         for (final prev in prevParticipants) {
+          if (prev.status == 'pending') continue;
           if (!currParticipants.any((p) => p.deviceId == prev.deviceId)) {
             notificationService.showLeaveNotification(
               context: context,
               participantName: prev.displayName,
             );
-          }
-        }
-
-        // Check for member disconnections
-        if (currMembers.length < prevMembers.length && mounted) {
-          notificationService.showLeaveNotification(
-            context: context,
-            participantName: 'A participant',
-          );
-        }
-
-        // Show approval dialogs for pending requests
-        for (final p in next.participants) {
-          if (p.isPending && _shownRequests.add(p.deviceId)) {
-            _showApprovalDialog(p);
           }
         }
       }
@@ -407,40 +402,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                   ),
                 ),
 
-                // 3. ROUTE LOADING OVERLAY — Positioned.fill keeps it below FABs
-                // IgnorePointer stops it eating touches once route arrives.
-                Positioned.fill(
-                  child: AnimatedOpacity(
-                    duration: const Duration(milliseconds: 500),
-                    opacity: data.routePoints.isEmpty ? 1.0 : 0.0,
-                    child: IgnorePointer(
-                      ignoring: data.routePoints.isNotEmpty,
-                      child: Container(
-                        color: Colors.black87,
-                        child: Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const CircularProgressIndicator(
-                                color: TraceColors.neonTeal,
-                                strokeWidth: 2.5,
-                              ),
-                              const SizedBox(height: 16),
-                              Text(
-                                'Calculating route...',
-                                style: TraceTypography.bodyMedium.copyWith(
-                                  color: Colors.white70,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-
-                // 4. RECENTER FAB — always above overlay
+                // 3. RECENTER FAB — always above non-blocking banners
                 const Positioned(
                   top: 52,
                   right: 16,
@@ -540,37 +502,16 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                   ),
                 ),
 
-                // 6. WAITING UI
-                if (data.peerPos == null)
-                  Positioned.fill(
-                    child: Container(
-                      color: Colors.black45,
-                      child: Center(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 24,
-                            vertical: 12,
-                          ),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF1E293B),
-                            borderRadius: BorderRadius.circular(20),
-                            border: Border.all(
-                              color: const Color(
-                                0xFF4ECDC4,
-                              ).withValues(alpha: 0.3),
-                            ),
-                          ),
-                          child: Text(
-                            'Waiting for $peerName signal...',
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
+                // 6. NON-BLOCKING STATUS BANNERS — positioned below top
+                // controls and wrapped in IgnorePointer so the map and all
+                // session/recenter/participant controls stay accessible.
+                TrackingStatusOverlays(
+                  isDisconnected: session.status == SessionStatus.disconnected,
+                  myPos: data.myPos,
+                  peerPos: data.peerPos,
+                  routePoints: data.routePoints,
+                  peerName: peerName,
+                ),
 
                 // 7. PEER SPOTLIGHT OVERLAY
                 if (data.isPeerSpotlighting)
@@ -591,6 +532,173 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
           );
         },
       ),
+    );
+  }
+}
+
+/// Reactive modal bottom sheet body for [TrackingScreen] participant controls.
+///
+/// Watches [sessionProvider] directly so participant status updates and
+/// in-flight approval spinners update while the sheet remains open.
+class ParticipantManagementSheet extends ConsumerWidget {
+  final VoidCallback? onActionError;
+
+  const ParticipantManagementSheet({super.key, this.onActionError});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final session = ref.watch(sessionProvider);
+    return DraggableScrollableSheet(
+      initialChildSize: 0.7,
+      minChildSize: 0.5,
+      maxChildSize: 0.9,
+      expand: false,
+      builder: (context, scrollController) {
+        return Container(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  const Text(
+                    'Participants',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 20,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1,
+                    ),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      color: Color(0xFF7A9BC0),
+                      size: 24,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Expanded(
+                child: SingleChildScrollView(
+                  controller: scrollController,
+                  child: ParticipantManagementPanel(
+                    participants: session.participants,
+                    presentMembers: session.presentMembers,
+                    isHost: session.isHost,
+                    approvingDeviceIds: session.approvingDeviceIds,
+                    onParticipantAction: (deviceId, approve) async {
+                      final ok = await ref
+                          .read(sessionProvider.notifier)
+                          .approveParticipant(deviceId, approve: approve);
+                      if (!ok) onActionError?.call();
+                    },
+                    isCompact: true,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Approval dialog that reflects in-flight approval state reactively and
+/// disables both actions while a request for the same device is pending.
+class ParticipantApprovalDialog extends ConsumerStatefulWidget {
+  final Participant participant;
+
+  const ParticipantApprovalDialog({super.key, required this.participant});
+
+  @override
+  ConsumerState<ParticipantApprovalDialog> createState() =>
+      _ParticipantApprovalDialogState();
+}
+
+class _ParticipantApprovalDialogState
+    extends ConsumerState<ParticipantApprovalDialog> {
+  bool _submitting = false;
+  bool? _pendingAction;
+
+  Future<void> _submit(bool approve) async {
+    final deviceId = widget.participant.deviceId;
+    if (_submitting || ref.read(sessionProvider).isApproving(deviceId)) return;
+
+    setState(() {
+      _submitting = true;
+      _pendingAction = approve;
+    });
+
+    final ok = await ref
+        .read(sessionProvider.notifier)
+        .approveParticipant(deviceId, approve: approve);
+
+    if (!mounted) return;
+    Navigator.pop(context, ok);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isApproving = ref.watch(
+      sessionProvider.select((s) => s.isApproving(widget.participant.deviceId)),
+    );
+    final isBusy = _submitting || isApproving;
+
+    return AlertDialog(
+      backgroundColor: const Color(0xFF1E293B),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+      ),
+      title: const Text(
+        'Join request',
+        style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800),
+      ),
+      content: Text(
+        '${widget.participant.displayName} wants to join this session.',
+        style: const TextStyle(color: Color(0xFF7A9BC0), fontSize: 13),
+      ),
+      actions: [
+        TextButton(
+          onPressed: isBusy ? null : () => _submit(false),
+          child: isBusy && _pendingAction == false
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.redAccent,
+                  ),
+                )
+              : Text(
+                  'Deny',
+                  style: TextStyle(
+                    color: isBusy ? Colors.grey : Colors.redAccent,
+                  ),
+                ),
+        ),
+        TextButton(
+          onPressed: isBusy ? null : () => _submit(true),
+          child: isBusy && (_pendingAction == true || _pendingAction == null)
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Color(0xFF00E676),
+                  ),
+                )
+              : Text(
+                  'Approve',
+                  style: TextStyle(
+                    color: isBusy ? Colors.grey : const Color(0xFF00E676),
+                  ),
+                ),
+        ),
+      ],
     );
   }
 }

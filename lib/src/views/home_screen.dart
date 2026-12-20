@@ -9,6 +9,7 @@ import '../providers/session_provider.dart';
 import '../widgets/permission_guard.dart';
 import '../widgets/session_cards.dart';
 import '../widgets/rejoin_banner.dart';
+import 'tracking_screen.dart';
 import 'waiting_room_screen.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
@@ -52,10 +53,25 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final isLoading = session.status == SessionStatus.loading;
 
     ref.listen<SessionState>(sessionProvider, (previous, next) {
-      if (next.status == SessionStatus.waiting && next.session != null) {
+      if (next.status == SessionStatus.waiting &&
+          next.session != null &&
+          previous?.status != SessionStatus.waiting &&
+          (ModalRoute.of(context)?.isCurrent ?? true)) {
         Navigator.push(
           context,
           MaterialPageRoute(builder: (_) => const WaitingRoomScreen()),
+        );
+      }
+      if (next.status == SessionStatus.tracking &&
+          next.session != null &&
+          previous?.status != SessionStatus.tracking &&
+          (ModalRoute.of(context)?.isCurrent ?? true)) {
+        // Direct-entry case (e.g. approved guest rejoining a started session)
+        // where joinSession resolves straight to tracking without visiting the
+        // Waiting Room.
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const TrackingScreen()),
         );
       }
       if (next.status == SessionStatus.error && next.errorMessage != null) {

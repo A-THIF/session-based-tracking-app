@@ -14,6 +14,7 @@ class ParticipantManagementPanel extends ConsumerWidget {
   final bool isHost;
   final Function(String, bool) onParticipantAction;
   final bool isCompact;
+  final Set<String>? approvingDeviceIds;
 
   const ParticipantManagementPanel({
     super.key,
@@ -22,10 +23,17 @@ class ParticipantManagementPanel extends ConsumerWidget {
     required this.isHost,
     required this.onParticipantAction,
     this.isCompact = false,
+    this.approvingDeviceIds,
   });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final Set<String> watchedInFlight = ref.watch(
+      sessionProvider.select<Set<String>>((s) => s.approvingDeviceIds),
+    );
+    final inFlightIds = (approvingDeviceIds ?? watchedInFlight)
+        .map((id) => id.trim().toLowerCase())
+        .toSet();
     final pending = participants.where((p) => p.isPending).toList();
     final approved = participants.where((p) => p.isApproved).toList();
     final left = participants.where((p) => p.isLeft).toList();
@@ -82,7 +90,7 @@ class ParticipantManagementPanel extends ConsumerWidget {
 
           // Status sections
           if (isHost && pending.isNotEmpty) ...[
-            _buildPendingSection(pending, context),
+            _buildPendingSection(pending, inFlightIds, context),
             if (approved.isNotEmpty || left.isNotEmpty || disconnected.isNotEmpty)
               const SizedBox(height: 12),
           ] else if (!isHost) ...[
@@ -116,7 +124,11 @@ class ParticipantManagementPanel extends ConsumerWidget {
     );
   }
 
-  Widget _buildPendingSection(List<Participant> pending, BuildContext context) {
+  Widget _buildPendingSection(
+    List<Participant> pending,
+    Set<String> inFlightIds,
+    BuildContext context,
+  ) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -139,12 +151,19 @@ class ParticipantManagementPanel extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 8),
-        ...pending.map((p) => _buildPendingParticipant(p, context)),
+        ...pending.map((p) => _buildPendingParticipant(p, inFlightIds, context)),
       ],
     );
   }
 
-  Widget _buildPendingParticipant(Participant participant, BuildContext context) {
+  Widget _buildPendingParticipant(
+    Participant participant,
+    Set<String> inFlightIds,
+    BuildContext context,
+  ) {
+    final isInFlight =
+        inFlightIds.contains(participant.deviceId.trim().toLowerCase());
+    
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Row(
@@ -180,13 +199,15 @@ class ParticipantManagementPanel extends ConsumerWidget {
               _ActionChip(
                 label: 'Deny',
                 color: Colors.redAccent,
-                onTap: () => onParticipantAction(participant.deviceId, false),
+                onTap: isInFlight ? null : () => onParticipantAction(participant.deviceId, false),
+                isLoading: isInFlight,
               ),
               const SizedBox(width: 6),
               _ActionChip(
                 label: 'Approve',
                 color: const Color(0xFF00E676),
-                onTap: () => onParticipantAction(participant.deviceId, true),
+                onTap: isInFlight ? null : () => onParticipantAction(participant.deviceId, true),
+                isLoading: isInFlight,
               ),
             ],
           ),
@@ -433,6 +454,10 @@ class ParticipantManagementPanel extends ConsumerWidget {
       statusText = 'Approved';
       statusColor = const Color(0xFF00E676);
       statusIcon = Icons.verified_rounded;
+    } else if (session.participantStatus == 'pending') {
+      statusText = 'Waiting for approval';
+      statusColor = const Color(0xFFFFB74D);
+      statusIcon = Icons.hourglass_top_rounded;
     } else if (session.participantStatus == 'rejected') {
       statusText = 'Rejected';
       statusColor = Colors.redAccent;
@@ -512,34 +537,45 @@ class ParticipantManagementPanel extends ConsumerWidget {
 class _ActionChip extends StatelessWidget {
   final String label;
   final Color color;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
+  final bool isLoading;
 
   const _ActionChip({
     required this.label,
     required this.color,
-    required this.onTap,
+    this.onTap,
+    this.isLoading = false,
   });
 
   @override
   Widget build(BuildContext context) {
     return GestureDetector(
-      onTap: onTap,
+      onTap: isLoading ? null : onTap,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         decoration: BoxDecoration(
-          color: color.withValues(alpha: 0.12),
+          color: (isLoading ? Colors.grey : color).withValues(alpha: 0.12),
           borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: color.withValues(alpha: 0.4)),
+          border: Border.all(color: (isLoading ? Colors.grey : color).withValues(alpha: 0.4)),
         ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: color,
-            fontSize: 10,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 0.5,
-          ),
-        ),
+        child: isLoading
+            ? SizedBox(
+                width: 12,
+                height: 12,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  valueColor: AlwaysStoppedAnimation<Color>(color),
+                ),
+              )
+            : Text(
+                label,
+                style: TextStyle(
+                  color: color,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.5,
+                ),
+              ),
       ),
     );
   }

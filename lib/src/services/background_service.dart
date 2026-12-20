@@ -7,6 +7,9 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:ably_flutter/ably_flutter.dart' as ably;
+import 'ably_channels.dart';
+import 'ably_capabilities.dart';
+import 'ably_token_details.dart';
 
 Future<void> initializeService() async {
   final service = FlutterBackgroundService();
@@ -87,8 +90,15 @@ void onStart(ServiceInstance service) async {
     final String? sessionCode = event?['sessionCode'];
     final String? deviceId = event?['deviceId'];
     final String? backendUrl = event?['backendUrl'];
+    final String? sessionToken = event?['sessionToken'];
 
     if (sessionCode == null || deviceId == null || backendUrl == null) return;
+    if (sessionToken == null || sessionToken.isEmpty) {
+      debugPrint(
+        '[BackgroundService] Missing sessionToken for $sessionCode; cannot authenticate /auth.',
+      );
+      return;
+    }
 
     final int myGeneration = ++generation;
 
@@ -100,23 +110,82 @@ void onStart(ServiceInstance service) async {
     await closeConnection();
     if (myGeneration != generation) return;
 
-    try {
-      // Get Ably token directly in the background isolate
+    Future<ably.TokenDetails> fetchAblyToken({bool allowRestore = true}) async {
       final tokenResponse = await http.get(
         Uri.parse(
           '$backendUrl/auth?sessionCode=$sessionCode&clientId=$deviceId',
         ),
+        headers: {'x-session-token': sessionToken},
       );
+      if (tokenResponse.statusCode != 200) {
+        throw Exception(
+          'Background /auth failed HTTP ${tokenResponse.statusCode}: ${tokenResponse.body}',
+        );
+      }
+      final tokenData = jsonDecode(tokenResponse.body);
+      final Map<String, dynamic> tokenMap = tokenData is Map
+          ? Map<String, dynamic>.from(tokenData)
+          : <String, dynamic>{};
+      final String? tokenString = tokenMap['token'] as String?;
+      if (tokenString == null || tokenString.isEmpty) {
+        throw Exception('Background /auth returned empty token');
+      }
+
+      // Location publishing requires explicit location-channel publish
+      // capabilities. Missing/malformed/restricted data fails closed so the
+      // isolate never attaches to the location channel or starts GPS.
+      if (locationPublishAuthorizedFromToken(tokenMap)) {
+        return buildAblyTokenDetails(tokenMap);
+      }
+
+      // If a presence-webhook outage marked this approved guest `disconnected`
+      // while the app was backgrounded, /auth returns a restricted token.
+      // Reconnect with the held credential to restore approval, then refetch
+      // once. If access is still insufficient, throw instead of publishing.
+      if (!allowRestore) {
+        throw Exception(
+          'Background location publishing not authorized for $sessionCode',
+        );
+      }
+
+      try {
+        final restore = await http.post(
+          Uri.parse('$backendUrl/session/reconnect'),
+          headers: {
+            'Content-Type': 'application/json',
+            'x-session-token': sessionToken,
+          },
+          body: jsonEncode({
+            'code': sessionCode,
+            'deviceId': deviceId,
+          }),
+        );
+        if (restore.statusCode == 200) {
+          final restored = jsonDecode(restore.body);
+          if (restored is Map && restored['status'] == 'approved') {
+            return await fetchAblyToken(allowRestore: false);
+          }
+        }
+      } catch (e) {
+        debugPrint('[BackgroundService] Reconnect restore failed: $e');
+      }
+      throw Exception(
+        'Background location publishing not authorized for $sessionCode',
+      );
+    }
+
+    try {
+      // Get Ably token directly in the background isolate with session auth.
+      final initialToken = await fetchAblyToken();
       if (myGeneration != generation) return;
 
-      final tokenData = jsonDecode(tokenResponse.body);
-      final String? tokenString = tokenData['token'] as String?;
-
-      if (tokenString == null) return;
-
       final opts = ably.ClientOptions();
-      opts.tokenDetails = ably.TokenDetails(tokenString);
+      opts.tokenDetails = initialToken;
       opts.clientId = deviceId;
+      opts.authCallback = (ably.TokenParams params) async {
+        debugPrint('[BackgroundService] Token renewal triggered');
+        return await fetchAblyToken();
+      };
 
       final ably.Realtime connection = ably.Realtime(options: opts);
       realtime = connection;
@@ -126,7 +195,10 @@ void onStart(ServiceInstance service) async {
         return;
       }
 
-      channel = connection.channels.get('session_$sessionCode');
+      channel = connection.channels.get(locationChannelName(sessionCode));
+      debugPrint(
+        '[BackgroundService] Connected as $deviceId on ${locationChannelName(sessionCode)}',
+      );
     } catch (e) {
       debugPrint('[BackgroundService] Ably setup failed: $e');
       // Never leave a half-open connection or a stale channel behind.
@@ -162,6 +234,7 @@ void onStart(ServiceInstance service) async {
             ),
           );
 
+    int consecutivePublishFailures = 0;
     positionSub =
         Geolocator.getPositionStream(
           locationSettings: locationSettings,
@@ -174,7 +247,7 @@ void onStart(ServiceInstance service) async {
           final ably.RealtimeChannel? current = channel;
           if (current == null || myGeneration != generation) return;
 
-          current.publish(
+          final publish = current.publish(
             name: 'location_update',
             data: {
               'lat': position.latitude,
@@ -184,6 +257,24 @@ void onStart(ServiceInstance service) async {
               'speed': position.speed, // 🟢 Added raw speed (m/s)
             },
           );
+          publish.then((_) {
+            consecutivePublishFailures = 0;
+          }).catchError((Object err) {
+            consecutivePublishFailures++;
+            debugPrint('[BackgroundService] location publish failed: $err');
+            final message = err.toString().toLowerCase();
+            final permissionDenied =
+                message.contains('capabilit') ||
+                message.contains('permission') ||
+                message.contains('not permitted') ||
+                message.contains('not authorized');
+            if (permissionDenied || consecutivePublishFailures >= 3) {
+              debugPrint(
+                '[BackgroundService] stopping GPS/Ably publishing after failure',
+              );
+              unawaited(stopTracking());
+            }
+          });
         });
   });
 }

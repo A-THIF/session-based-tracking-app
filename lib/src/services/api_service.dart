@@ -6,6 +6,19 @@ import '../models/session_model.dart';
 import '../config/constants.dart';
 import 'user_service.dart';
 
+/// Preserves HTTP status and server message so callers can map auth/state
+/// failures accurately instead of collapsing every error to one message.
+class ApiException implements Exception {
+  final String message;
+  final int? statusCode;
+
+  const ApiException(this.message, {this.statusCode});
+
+  @override
+  String toString() =>
+      statusCode != null ? 'ApiException($statusCode): $message' : message;
+}
+
 class ApiService {
   ApiService({http.Client? client}) : _client = client ?? http.Client();
 
@@ -122,7 +135,10 @@ class ApiService {
       );
     }
 
-    throw Exception(data['error'] ?? data['message'] ?? 'Join failed');
+    throw ApiException(
+      (data['error'] ?? data['message'] ?? 'Join failed').toString(),
+      statusCode: response.statusCode,
+    );
   }
 
   /// Host-only: approve or reject a participant request.
@@ -151,20 +167,65 @@ class ApiService {
   }
 
   /// Host-only: start the session after at least one participant is approved.
-  Future<bool> startSession(String code) async {
+  /// Returns structured status/error details so callers can show exact reasons.
+  Future<({bool ok, int? statusCode, String? error, bool notified})>
+      startSessionDetailed(String code) async {
     try {
       final headers = await _headers(code);
-      if (!headers.containsKey('x-session-token')) return false;
+      if (!headers.containsKey('x-session-token')) {
+        return (
+          ok: false,
+          statusCode: 401,
+          error: 'Missing host session credential.',
+          notified: false,
+        );
+      }
       final response = await _client.post(
         Uri.parse('$_baseUrl/session/start'),
         headers: headers,
         body: jsonEncode({'code': code}),
       );
-      return response.statusCode == 200;
+      Map<String, dynamic>? data;
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map) data = Map<String, dynamic>.from(decoded);
+      } catch (_) {}
+
+      if (response.statusCode == 200) {
+        final notified = data?['notified'] != false;
+        if (!notified) {
+          debugPrint(
+            '[ApiService] startSession succeeded but Ably broadcast reported notified=false for $code',
+          );
+        }
+        return (ok: true, statusCode: 200, error: null, notified: notified);
+      }
+      final serverError =
+          (data?['error'] ?? data?['message'])?.toString();
+      debugPrint(
+        '[ApiService] startSession failed HTTP ${response.statusCode}: $serverError',
+      );
+      return (
+        ok: false,
+        statusCode: response.statusCode,
+        error: serverError,
+        notified: false,
+      );
     } catch (e) {
       debugPrint('Start session failed: $e');
-      return false;
+      return (
+        ok: false,
+        statusCode: null,
+        error: e.toString(),
+        notified: false,
+      );
     }
+  }
+
+  /// Host-only: start the session after at least one participant is approved.
+  Future<bool> startSession(String code) async {
+    final result = await startSessionDetailed(code);
+    return result.ok;
   }
 
   /// Host-only: participant list with approval status.
@@ -222,13 +283,23 @@ class ApiService {
       headers: headers,
     );
 
-    final data = jsonDecode(response.body);
+    Map<String, dynamic> data = const {};
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map) data = Map<String, dynamic>.from(decoded);
+    } catch (_) {}
 
-    if (data['success'] == true || data['token'] != null) {
+    if (response.statusCode == 200 &&
+        (data['success'] == true || data['token'] != null)) {
       return data;
     }
 
-    throw Exception("Ably Token generation failed");
+    final message = (data['message'] ?? data['error'] ?? 'Ably Token generation failed')
+        .toString();
+    debugPrint(
+      '[ApiService] getAblyToken failed HTTP ${response.statusCode}: $message',
+    );
+    throw ApiException(message, statusCode: response.statusCode);
   }
 
   // --- Session Details -----------------------------------------------------
@@ -243,7 +314,20 @@ class ApiService {
         queryParameters: {'deviceId': deviceId},
       );
       final response = await _client.get(uri, headers: headers);
-      return jsonDecode(response.body);
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map) {
+        final map = Map<String, dynamic>.from(decoded);
+        if (response.statusCode != 200) {
+          map['success'] = false;
+          map['statusCode'] = response.statusCode;
+        }
+        return map;
+      }
+      return {
+        'success': false,
+        'statusCode': response.statusCode,
+        'error': 'Invalid session info response',
+      };
     } catch (e) {
       debugPrint('Get session details failed: $e');
       return {'success': false, 'error': 'Could not fetch session info'};
@@ -295,11 +379,52 @@ class ApiService {
         }),
       );
       
-      final data = jsonDecode(response.body);
+      Map<String, dynamic> data = {};
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map) data = Map<String, dynamic>.from(decoded);
+      } catch (_) {}
+
+      if (response.statusCode != 200) {
+        data.putIfAbsent('success', () => false);
+        data['statusCode'] = response.statusCode;
+      }
       return data;
     } catch (e) {
       debugPrint('Reconnect session failed: $e');
       return {'success': false, 'error': 'Reconnection failed'};
+    }
+  }
+
+  /// Non-mutating status read for the current participant.
+  ///
+  /// Returns only this participant's own status and whether the session has
+  /// started. Never rotates credentials or emits join/rejoin events.
+  Future<Map<String, dynamic>> getSessionStatus(
+    String code,
+    String deviceId,
+  ) async {
+    try {
+      final headers = await _headers(code);
+      final uri = Uri.parse('$_baseUrl/session/status').replace(
+        queryParameters: {'code': code, 'deviceId': deviceId},
+      );
+      final response = await _client.get(uri, headers: headers);
+
+      Map<String, dynamic> data = {};
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map) data = Map<String, dynamic>.from(decoded);
+      } catch (_) {}
+
+      if (response.statusCode != 200) {
+        data['success'] = false;
+        data['statusCode'] = response.statusCode;
+      }
+      return data;
+    } catch (e) {
+      debugPrint('Get session status failed: $e');
+      return {'success': false, 'error': 'Status sync failed'};
     }
   }
 

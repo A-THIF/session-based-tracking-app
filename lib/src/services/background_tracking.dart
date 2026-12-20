@@ -34,12 +34,15 @@ class BackgroundTracking {
     required String sessionCode,
     required String deviceId,
     required String backendUrl,
+    String? sessionToken,
   }) async {
     _running = true;
     _send('startTracking', {
       'sessionCode': sessionCode,
       'deviceId': deviceId,
       'backendUrl': backendUrl,
+      if (sessionToken != null && sessionToken.isNotEmpty)
+        'sessionToken': sessionToken,
     });
   }
 

@@ -113,6 +113,20 @@ class NotificationService {
     );
   }
 
+  /// Shows a participant disconnect notification (temporary connection loss,
+  /// distinct from an explicit leave).
+  void showDisconnectNotification({
+    required BuildContext context,
+    required String participantName,
+  }) {
+    showParticipantNotification(
+      context: context,
+      title: 'Participant Disconnected',
+      message: '$participantName lost connection',
+      type: NotificationType.disconnected,
+    );
+  }
+
   /// Shows a participant rejoin notification
   void showRejoinNotification({
     required BuildContext context,
@@ -126,7 +140,7 @@ class NotificationService {
     );
   }
 
-  /// Shows an approval notification
+  /// Shows an approval notification (strictly for approved/rejected transitions).
   void showApprovalNotification({
     required BuildContext context,
     required bool isApproved,
@@ -142,6 +156,51 @@ class NotificationService {
       title: title,
       message: message,
       type: type,
+      duration: const Duration(seconds: 4),
+    );
+  }
+
+  /// Shows the appropriate guest notification for a specific status change.
+  /// Never maps `pending`, `left`, `disconnected`, or `none` to "Request Denied".
+  void showGuestStatusNotification({
+    required BuildContext context,
+    required String status,
+  }) {
+    switch (status) {
+      case 'approved':
+        showApprovalNotification(context: context, isApproved: true);
+        break;
+      case 'rejected':
+        showApprovalNotification(context: context, isApproved: false);
+        break;
+      case 'disconnected':
+        showNetworkNotification(context: context, isConnected: false);
+        break;
+      case 'left':
+        showParticipantNotification(
+          context: context,
+          title: 'Left Session',
+          message: 'You left the tracking session',
+          type: NotificationType.leave,
+          duration: const Duration(seconds: 3),
+        );
+        break;
+      default:
+        // 'pending', 'none', etc. should not emit a rejection alert.
+        break;
+    }
+  }
+
+  /// Shows a distinct connection / session error notification.
+  void showErrorNotification({
+    required BuildContext context,
+    required String message,
+  }) {
+    showParticipantNotification(
+      context: context,
+      title: 'Connection Error',
+      message: message,
+      type: NotificationType.error,
       duration: const Duration(seconds: 4),
     );
   }
