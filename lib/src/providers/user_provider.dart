@@ -30,6 +30,11 @@ class UserNotifier extends AsyncNotifier<UserProfile?> {
   Future<void> sendPulse() async {
     await _service.sendPulse();
   }
+
+  Future<void> resetIdentity() async {
+    await _service.resetIdentity();
+    state = const AsyncData(null);
+  }
 }
 
 final userProvider = AsyncNotifierProvider<UserNotifier, UserProfile?>(

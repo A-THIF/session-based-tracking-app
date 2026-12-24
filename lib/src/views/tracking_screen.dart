@@ -5,6 +5,7 @@ import '../providers/session_provider.dart';
 import '../providers/tracking_provider.dart';
 import '../providers/map_navigation_provider.dart';
 import '../providers/map_theme_provider.dart';
+import '../providers/user_provider.dart';
 import '../services/api_service.dart';
 import '../services/background_tracking.dart';
 import '../services/notification_service.dart';
@@ -146,6 +147,10 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
   Widget build(BuildContext context) {
     final session = ref.watch(sessionProvider);
     final trackingAsync = ref.watch(liveTrackingProvider);
+    final myDisplayName =
+        ref.watch(userProvider).valueOrNull?.username ??
+        session.username ??
+        'Me';
     final peerName = session.presentMembers.isNotEmpty
         ? session.presentMembers.first
         : 'Peer';
@@ -355,7 +360,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                   routeIsFallback: data.isRouteFallback,
                   peerTimeout: data.isPeerTimeout,
                   isGpsLost: data.isGpsLost,
-                  myUsername: session.username ?? 'Me',
+                  myUsername: myDisplayName,
                   peerName: peerName,
                   onGesture: () => ref
                       .read(mapNavigationProvider.notifier)
@@ -370,11 +375,15 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                   child: ProximityInfoWidget(
                     distance: data.distanceLabel,
                     eta: data.etaLabel,
-                    myName: session.username ?? 'Me',
+                    myName: myDisplayName,
                     peerName: peerName,
                     mySpeed: data.mySpeedKmh,
                     peerSpeed: data.peerSpeedKmh,
                     peerConnected: !data.isPeerTimeout,
+                    travelMode: data.travelMode,
+                    onTravelModeChanged: (mode) => ref
+                        .read(liveTrackingProvider.notifier)
+                        .setTravelMode(mode),
                     isSpotlightActive:
                         data.isSpotlightActive, // 🟢 From Provider
                     onSpotlightToggle: () async {
@@ -387,7 +396,7 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                         MaterialPageRoute(
                           builder: (_) => SpotlightScreen(
                             color: const Color(0xFF4ECDC4),
-                            username: session.username ?? 'Me',
+                            username: myDisplayName,
                             distanceMeters: data.roadDistance,
                             isSelf: true,
                             onCancel: () {

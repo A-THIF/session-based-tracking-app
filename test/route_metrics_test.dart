@@ -3,16 +3,18 @@ import 'package:session_based_tracking_app/src/utils/route_metrics.dart';
 
 void main() {
   group('distance labels', () {
-    test('metres below one kilometre', () {
+    test('metres below one kilometre, never rounds to 1000 m', () {
       expect(RouteMetrics.distanceLabel(0), '0 m');
-      expect(RouteMetrics.distanceLabel(850), '850 m');
-      expect(RouteMetrics.distanceLabel(999), '999 m');
+      expect(RouteMetrics.distanceLabel(320), '320 m');
+      expect(RouteMetrics.distanceLabel(999.4), '999 m');
+      expect(RouteMetrics.distanceLabel(999.6), '1.0 km');
     });
 
-    test('kilometres use two decimals, not raw metres', () {
-      expect(RouteMetrics.distanceLabel(1000), '1.00 km');
-      expect(RouteMetrics.distanceLabel(1234), '1.23 km');
-      expect(RouteMetrics.distanceLabel(15700), '15.70 km');
+    test('kilometres use one decimal, not raw metres', () {
+      expect(RouteMetrics.distanceLabel(1000), '1.0 km');
+      expect(RouteMetrics.distanceLabel(1234), '1.2 km');
+      expect(RouteMetrics.distanceLabel(1440), '1.4 km');
+      expect(RouteMetrics.distanceLabel(15700), '15.7 km');
     });
 
     test('invalid values degrade to zero instead of NaN', () {

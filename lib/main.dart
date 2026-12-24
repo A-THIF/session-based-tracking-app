@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'src/theme/retro_theme.dart';
 import 'src/providers/user_provider.dart';
 import 'src/services/background_service.dart'; // Note: I am using the paths you provided in your earlier snippets
+import 'src/views/account_settings_screen.dart';
 import 'src/views/home_screen.dart'; 
 import 'src/views/identity/identity_screen.dart';
 
@@ -30,6 +31,7 @@ class TraceApp extends StatelessWidget {
         '/': (context) => const _RootRouter(),
         '/home': (context) => const HomeScreen(),
         '/identity': (context) => const IdentityScreen(),
+        '/settings': (context) => const AccountSettingsScreen(),
       },
     );
   }

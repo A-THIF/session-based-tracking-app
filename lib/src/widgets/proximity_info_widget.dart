@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../providers/settings_provider.dart';
 
 class ProximityInfoWidget extends StatelessWidget {
   final String distance;
@@ -8,6 +9,8 @@ class ProximityInfoWidget extends StatelessWidget {
   final bool peerConnected;
   final double mySpeed; // 🟢 Add this
   final double peerSpeed; // 🟢 Add this
+  final TravelMode travelMode;
+  final ValueChanged<TravelMode>? onTravelModeChanged;
   // ── Spotlight ──────────────────────────────────────────────────
   final bool isSpotlightActive;
   final VoidCallback onSpotlightToggle;
@@ -23,6 +26,8 @@ class ProximityInfoWidget extends StatelessWidget {
     required this.isSpotlightActive,
     required this.onSpotlightToggle,
     this.peerConnected = true,
+    this.travelMode = TravelMode.walking,
+    this.onTravelModeChanged,
   });
 
   @override
@@ -115,12 +120,34 @@ class ProximityInfoWidget extends StatelessWidget {
                 child: _StatCell(
                   icon: Icons.timer_rounded,
                   accent: const Color(0xFFFFB74D),
-                  label: 'ETA (walking)',
+                  label: 'ETA (${travelMode.name})',
                   value: eta,
                 ),
               ),
             ],
           ),
+
+          if (onTravelModeChanged != null) ...[
+            const SizedBox(height: 10),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                _TravelModeChip(
+                  icon: Icons.directions_walk,
+                  label: 'Walking',
+                  selected: travelMode == TravelMode.walking,
+                  onTap: () => onTravelModeChanged!(TravelMode.walking),
+                ),
+                const SizedBox(width: 8),
+                _TravelModeChip(
+                  icon: Icons.directions_car,
+                  label: 'Driving',
+                  selected: travelMode == TravelMode.driving,
+                  onTap: () => onTravelModeChanged!(TravelMode.driving),
+                ),
+              ],
+            ),
+          ],
 
           const SizedBox(height: 14),
           const Divider(color: Color(0xFF1E3A5F), height: 1),
@@ -329,6 +356,60 @@ class _SpotlightRow extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _TravelModeChip extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _TravelModeChip({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected
+              ? const Color(0xFF4ECDC4).withValues(alpha: 0.18)
+              : const Color(0xFF1E293B),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: selected
+                ? const Color(0xFF4ECDC4)
+                : const Color(0xFF1E3A5F),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 14,
+              color: selected ? const Color(0xFF4ECDC4) : const Color(0xFF7A9BC0),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                color: selected ? const Color(0xFF4ECDC4) : const Color(0xFF7A9BC0),
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

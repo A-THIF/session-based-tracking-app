@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/session_provider.dart';
 import '../widgets/permission_guard.dart';
+import '../widgets/profile/profile_badge_widget.dart';
 import '../widgets/session_cards.dart';
 import '../widgets/rejoin_banner.dart';
 import 'tracking_screen.dart';
@@ -95,7 +96,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const SizedBox(height: 24),
+              const SizedBox(height: 8),
+
+              // ── Profile Pill -> Account & Settings ────────────────────
+              Align(
+                alignment: Alignment.centerRight,
+                child: GestureDetector(
+                  onTap: () => Navigator.pushNamed(context, '/settings'),
+                  child: const ProfileBadgeWidget(),
+                ),
+              ),
+
+              const SizedBox(height: 16),
 
               // ── Logo / Title ───────────────────────────────────────────
               Center(

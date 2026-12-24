@@ -8,6 +8,7 @@ import '../services/ably_service.dart';
 import '../services/location_message_validator.dart';
 import '../services/routing_service.dart';
 import 'session_provider.dart';
+import 'settings_provider.dart';
 import '../utils/navigation_utils.dart';
 import '../utils/kalman_filter.dart';
 import '../utils/route_metrics.dart';
@@ -45,6 +46,9 @@ class TrackingData {
   /// route (routing failed, unauthorized, or timed out).
   final bool isRouteFallback;
 
+  /// Per-user active travel mode (`walking` or `driving`). Never synced to peer.
+  final TravelMode travelMode;
+
   const TrackingData({
     this.myPos,
     this.peerPos,
@@ -67,6 +71,7 @@ class TrackingData {
     this.isGpsLost = false,
     this.showBatteryWarning = false,
     this.isRouteFallback = false,
+    this.travelMode = TravelMode.walking,
   });
 
   TrackingData copyWith({
@@ -91,6 +96,7 @@ class TrackingData {
     bool? isGpsLost,
     bool? showBatteryWarning,
     bool? isRouteFallback,
+    TravelMode? travelMode,
   }) {
     return TrackingData(
       myPos: myPos ?? this.myPos,
@@ -114,8 +120,28 @@ class TrackingData {
       isGpsLost: isGpsLost ?? this.isGpsLost,
       showBatteryWarning: showBatteryWarning ?? this.showBatteryWarning,
       isRouteFallback: isRouteFallback ?? this.isRouteFallback,
+      travelMode: travelMode ?? this.travelMode,
     );
   }
+}
+
+/// Guards against stale route responses overwriting newer travel-mode picks.
+class RouteRequestTracker {
+  int _seq = 0;
+  TravelMode activeMode;
+
+  RouteRequestTracker({this.activeMode = TravelMode.walking});
+
+  ({int seq, TravelMode mode}) startRequest() =>
+      (seq: ++_seq, mode: activeMode);
+
+  void switchMode(TravelMode next) {
+    activeMode = next;
+    _seq++;
+  }
+
+  bool isCurrent(int seq, TravelMode mode) =>
+      seq == _seq && mode == activeMode;
 }
 
 class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
@@ -130,6 +156,8 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
   bool _stopped = false; // set once teardown starts; blocks late GPS packets
 
   final RoutingService _routingService = RoutingService();
+  final RouteRequestTracker _routeTracker = RouteRequestTracker();
+  bool _batteryAwareEnabled = true;
 
   DateTime? _lastRouteFetch;
   LatLng? _lastRoutePos;
@@ -196,14 +224,43 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
     debugPrint('[LiveTracking] Ably ready, starting tracking...');
 
     final myDeviceId = session.deviceId!;
+    final settings = ref.read(settingsProvider);
+    _routeTracker.switchMode(settings.defaultTravelMode);
+    _batteryAwareEnabled = settings.batteryAwarePolling;
+
+    ref.listen<bool>(
+      settingsProvider.select((s) => s.batteryAwarePolling),
+      (_, enabled) {
+        _batteryAwareEnabled = enabled;
+        if (!enabled) {
+          _batteryTimer?.cancel();
+          _batteryTimer = null;
+          if (_isBatteryLow) {
+            _isBatteryLow = false;
+            if (_started && !_stopped) {
+              _startGpsPublisher(ablyService, myDeviceId);
+            }
+          }
+        } else if (_started && !_stopped) {
+          _startBatteryMonitor(ablyService, myDeviceId);
+        }
+      },
+    );
+
     final initialPaths = await _loadHistory(_currentSessionCode!);
 
     _startGpsPublisher(ablyService, myDeviceId);
     _startPeerListener(ablyService, myDeviceId);
     _startWatchdog(_currentSessionCode!);
-    _startBatteryMonitor(ablyService, myDeviceId);
+    if (_batteryAwareEnabled) {
+      _startBatteryMonitor(ablyService, myDeviceId);
+    }
 
-    return TrackingData(myPath: initialPaths.$1, peerPath: initialPaths.$2);
+    return TrackingData(
+      myPath: initialPaths.$1,
+      peerPath: initialPaths.$2,
+      travelMode: settings.defaultTravelMode,
+    );
   }
 
   void toggleSpotlight() {
@@ -224,6 +281,43 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
     // Tell peer we found them — turns off their pulse too
     ref.read(ablyServiceProvider).publishSpotlight(false);
     state = AsyncData(current.copyWith(isPeerSpotlighting: false));
+  }
+
+  /// Switches this user's travel mode for the current tracking session only.
+  /// Does not modify the saved default or notify the peer.
+  void setTravelMode(TravelMode mode) {
+    final current = state.valueOrNull;
+    if (current == null || current.travelMode == mode) return;
+    _routeTracker.switchMode(mode);
+    _lastRouteFetch = null;
+    state = AsyncData(
+      current.copyWith(
+        travelMode: mode,
+        etaLabel: (mode == TravelMode.driving && current.isRouteFallback)
+            ? 'ETA unavailable'
+            : current.etaLabel,
+      ),
+    );
+    final peerPos = current.peerPos;
+    if (_currentSessionCode != null &&
+        current.myPos != null &&
+        peerPos != null) {
+      _maybeUpdateRoute(current.myPos, peerPos, force: true);
+    }
+  }
+
+  static String etaLabelForRoute({
+    required TravelMode mode,
+    required bool isFallback,
+    required double distanceMeters,
+    required int durationSeconds,
+  }) {
+    if (mode == TravelMode.driving) {
+      return isFallback
+          ? 'ETA unavailable'
+          : RouteMetrics.etaLabel(durationSeconds);
+    }
+    return RouteMetrics.etaLabel(RouteMetrics.walkingSeconds(distanceMeters));
   }
 
   /// Called by the UI after showing the low-battery snackbar to reset the flag.
@@ -502,8 +596,13 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
     });
   }
 
-  void _maybeUpdateRoute(LatLng? myPos, LatLng peerPos) async {
-    if (myPos == null || _stopped || _routeFetchInFlight) return;
+  void _maybeUpdateRoute(
+    LatLng? myPos,
+    LatLng peerPos, {
+    bool force = false,
+  }) async {
+    if (myPos == null || _stopped) return;
+    if (!force && _routeFetchInFlight) return;
 
     final now = DateTime.now();
 
@@ -536,11 +635,13 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
     // the peer was the one moving. 15s is the floor, so a 1 Hz packet stream
     // cannot hammer the routing provider.
     final needsFetch =
+        force ||
         elapsed == null ||
         (elapsed.inSeconds > 60 && distanceMoved > 200) ||
         (elapsed.inSeconds > 15 && peerMoved > 150);
     if (!needsFetch) return;
 
+    final req = _routeTracker.startRequest();
     _routeFetchInFlight = true;
     _lastRouteFetch = now;
     _lastRoutePos = myPos;
@@ -552,15 +653,12 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
         peerPos,
         sessionCode: _currentSessionCode,
         deviceId: ref.read(sessionProvider).deviceId,
+        mode: req.mode.name,
       );
-      if (_stopped) return;
+      if (_stopped || !_routeTracker.isCurrent(req.seq, req.mode)) return;
 
       final current = state.valueOrNull;
       if (current == null) return;
-
-      // ETA is a walking readout, so it is derived from the routed distance
-      // rather than the provider's driving duration.
-      final etaSeconds = RouteMetrics.walkingSeconds(routeData.distanceMeters);
 
       state = AsyncData(
         _recalc(
@@ -569,7 +667,12 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
             distanceLabel: RouteMetrics.distanceLabel(
               routeData.distanceMeters,
             ),
-            etaLabel: RouteMetrics.etaLabel(etaSeconds),
+            etaLabel: etaLabelForRoute(
+              mode: req.mode,
+              isFallback: routeData.isFallback,
+              distanceMeters: routeData.distanceMeters,
+              durationSeconds: routeData.durationSeconds,
+            ),
             roadDistance: routeData.distanceMeters,
             roadDuration: routeData.durationSeconds,
             isRouteFallback: routeData.isFallback,
@@ -578,13 +681,10 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
       );
     } catch (e) {
       debugPrint('[Routing] Error: $e — using straight-line estimate.');
-      if (!_stopped) {
+      if (!_stopped && _routeTracker.isCurrent(req.seq, req.mode)) {
         final fallback = RoadRoute.fallback(myPos, peerPos);
         final current = state.valueOrNull;
         if (current != null) {
-          final etaSeconds = RouteMetrics.walkingSeconds(
-            fallback.distanceMeters,
-          );
           state = AsyncData(
             _recalc(
               current.copyWith(
@@ -592,7 +692,12 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
                 distanceLabel: RouteMetrics.distanceLabel(
                   fallback.distanceMeters,
                 ),
-                etaLabel: RouteMetrics.etaLabel(etaSeconds),
+                etaLabel: etaLabelForRoute(
+                  mode: req.mode,
+                  isFallback: true,
+                  distanceMeters: fallback.distanceMeters,
+                  durationSeconds: fallback.durationSeconds,
+                ),
                 roadDistance: fallback.distanceMeters,
                 roadDuration: fallback.durationSeconds,
                 isRouteFallback: true,
@@ -602,7 +707,9 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
         }
       }
     } finally {
-      _routeFetchInFlight = false;
+      if (_routeTracker.isCurrent(req.seq, req.mode)) {
+        _routeFetchInFlight = false;
+      }
     }
   }
 
@@ -643,7 +750,11 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
           : RouteMetrics.distanceLabel(straightLine),
       etaLabel: hasRoadRoute
           ? data.etaLabel
-          : RouteMetrics.etaLabel(RouteMetrics.walkingSeconds(straightLine)),
+          : (data.travelMode == TravelMode.driving
+              ? 'ETA unavailable'
+              : RouteMetrics.etaLabel(
+                  RouteMetrics.walkingSeconds(straightLine),
+                )),
       roadDistance: hasRoadRoute ? data.roadDistance : straightLine,
       targetBearing: bearing,
       isCompassMode: data.isCompassMode || straightLine < 25,

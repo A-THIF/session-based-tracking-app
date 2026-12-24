@@ -9,6 +9,7 @@ import '../services/api_service.dart';
 import '../services/ably_service.dart';
 import '../services/background_tracking.dart';
 import '../services/secure_store.dart';
+import 'map_theme_provider.dart';
 
 enum SessionStatus { idle, loading, waiting, tracking, error, terminated, disconnected }
 
@@ -139,6 +140,60 @@ class SessionNotifier extends StateNotifier<SessionState> {
   static Future<String?> readSavedSessionCode() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getString(_kActiveSessionKey);
+  }
+
+  /// Checks whether [sessionState] is active or has a still-valid rejoinable
+  /// session on disk. If a saved rejoin code is found while [sessionState] is
+  /// idle/terminated/error, validates it with the backend and clears the stale
+  /// key when the session has ended or expired (404/410/403).
+  static Future<bool> hasActiveOrValidRejoinSession(
+    SessionState sessionState, {
+    Future<String?> Function()? readSavedCode,
+    Future<void> Function(String code)? clearSavedCode,
+    Future<String> Function()? readDeviceId,
+    Future<Map<String, dynamic>> Function(String code, String deviceId)?
+        fetchSessionStatus,
+  }) async {
+    if (sessionState.status == SessionStatus.waiting ||
+        sessionState.status == SessionStatus.tracking ||
+        sessionState.status == SessionStatus.loading ||
+        sessionState.status == SessionStatus.disconnected) {
+      return true;
+    }
+
+    final savedCode = await (readSavedCode ?? readSavedSessionCode)();
+    if (savedCode == null || savedCode.trim().isEmpty) {
+      return false;
+    }
+    final normalized = savedCode.trim().toUpperCase();
+
+    final api = ApiService();
+    final clearFn = clearSavedCode ??
+        (String code) async {
+          await api.clearSessionToken(code);
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.remove(_kActiveSessionKey);
+        };
+
+    try {
+      final deviceId = await (readDeviceId ?? api.getDeviceId)();
+      final statusRes = await (fetchSessionStatus ?? api.getSessionStatus)(
+        normalized,
+        deviceId,
+      );
+      final codeNum = statusRes['statusCode'];
+      if (statusRes['success'] == true) {
+        return true;
+      }
+      if (codeNum == 404 || codeNum == 410 || codeNum == 403 || codeNum == 401) {
+        await clearFn(normalized);
+        return false;
+      }
+      // Transient network / 5xx error: keep locked rather than risking reset mid-session.
+      return true;
+    } catch (_) {
+      return true;
+    }
   }
 
   // ── Community 1: Home actions ────────────────────────────────────────────
@@ -693,6 +748,7 @@ class SessionNotifier extends StateNotifier<SessionState> {
     _channelSub = null;
     _ref.read(ablyServiceProvider).dispose();
     await _clearActiveSession();
+    _ref.read(mapThemeProvider.notifier).clearOverride();
     state = const SessionState();
   }
 
@@ -740,6 +796,7 @@ class SessionNotifier extends StateNotifier<SessionState> {
     await _channelSub?.cancel();
     _channelSub = null;
     _ref.read(ablyServiceProvider).dispose();
+    _ref.read(mapThemeProvider.notifier).clearOverride();
     state = const SessionState();
   }
 
@@ -1006,7 +1063,9 @@ class SessionNotifier extends StateNotifier<SessionState> {
     final sessionCode = state.session?.code;
     unawaited(_stopBackgroundTracking());
     unawaited(_clearSessionToken(sessionCode));
+    unawaited(_clearActiveSession());
     _ref.read(ablyServiceProvider).dispose();
+    _ref.read(mapThemeProvider.notifier).clearOverride();
     state = state.copyWith(status: SessionStatus.terminated);
   }
 

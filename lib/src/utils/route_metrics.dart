@@ -11,13 +11,14 @@ class RouteMetrics {
   /// Average walking speed behind the "ETA (walking)" readout.
   static const double walkingSpeedMps = 1.4;
 
-  /// `850 m` / `1.24 km` — never a bare metre count for kilometre distances.
+  /// `320 m` / `1.4 km` — never shows `1000 m` or a bare metre count >= 1 km.
   static String distanceLabel(double meters) {
     final value = (meters.isFinite && meters > 0) ? meters : 0.0;
-    if (value >= 1000) {
-      return '${(value / 1000).toStringAsFixed(2)} km';
+    final roundedMeters = value.round();
+    if (roundedMeters >= 1000) {
+      return '${(value / 1000).toStringAsFixed(1)} km';
     }
-    return '${value.toStringAsFixed(0)} m';
+    return '$roundedMeters m';
   }
 
   /// `45s` / `3m 20s` / `12m`
