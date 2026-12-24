@@ -8,6 +8,7 @@ import '../models/session_model.dart';
 import '../services/api_service.dart';
 import '../services/ably_service.dart';
 import '../services/background_tracking.dart';
+import '../services/secure_store.dart';
 
 enum SessionStatus { idle, loading, waiting, tracking, error, terminated, disconnected }
 
@@ -110,8 +111,8 @@ class SessionNotifier extends StateNotifier<SessionState> {
 
   // Get username for presence display
   Future<String> _getDisplayName() async {
-    final prefs = await SharedPreferences.getInstance();
-    final stored = prefs.getString('user_profile');
+    // F-05: the profile lives in secure storage, not SharedPreferences.
+    final stored = await SecureStore.instance.read('user_profile');
     if (stored == null) return 'unknown';
     try {
       final json = jsonDecode(stored);
@@ -459,8 +460,22 @@ class SessionNotifier extends StateNotifier<SessionState> {
         status: started ? SessionStatus.tracking : state.status,
         clearError: true,
       );
-    } else if (status == 'rejected') {
-      state = state.copyWith(participantStatus: 'rejected');
+    } else if (status == 'rejected' || status == 'left') {
+      // F-02: the backend revoked this device's access. Stop GPS publishing
+      // immediately — in this isolate and in the background location
+      // isolate — and drop credentials instead of waiting for the Ably token
+      // to expire.
+      final sessionCode = state.session?.code;
+      final wasTracking =
+          state.status == SessionStatus.tracking ||
+          state.status == SessionStatus.disconnected;
+      unawaited(_stopBackgroundTracking());
+      unawaited(_clearSessionToken(sessionCode));
+      _ref.read(ablyServiceProvider).dispose();
+      state = state.copyWith(
+        participantStatus: status,
+        status: wasTracking ? SessionStatus.terminated : state.status,
+      );
     } else {
       state = state.copyWith(participantStatus: status);
     }
@@ -661,8 +676,9 @@ class SessionNotifier extends StateNotifier<SessionState> {
       try {
         // The host credential is what the backend verifies. It is cleared by
         // a successful end, so a failed attempt can still be retried.
+        // The backend itself broadcasts `session_state: ended` after the
+        // purge commits (TRC-01); clients no longer publish lifecycle events.
         final deviceId = state.deviceId ?? await _getUuid();
-        _ref.read(ablyServiceProvider).publishSessionEnded();
         await _api.endSession(sessionCode, deviceId);
       } catch (e) {
         debugPrint('[Session] endSession HTTP failed: $e');

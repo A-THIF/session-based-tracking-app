@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
 import '../models/session_model.dart';
 import '../config/constants.dart';
+import 'secure_store.dart';
 import 'user_service.dart';
 
 /// Preserves HTTP status and server message so callers can map auth/state
@@ -48,8 +48,9 @@ class ApiService {
 
   Future<String?> getSessionToken(String code) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      return prefs.getString('$_tokenKeyPrefix$code');
+      // F-05: credentials live in Keystore-backed secure storage, never
+      // plaintext SharedPreferences.
+      return await SecureStore.instance.read('$_tokenKeyPrefix$code');
     } catch (e) {
       debugPrint('Read session token failed: $e');
       return null;
@@ -58,12 +59,11 @@ class ApiService {
 
   Future<void> _saveSessionToken(String code, String? token) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
       final key = '$_tokenKeyPrefix$code';
       if (token == null || token.isEmpty) {
-        await prefs.remove(key);
+        await SecureStore.instance.delete(key);
       } else {
-        await prefs.setString(key, token);
+        await SecureStore.instance.write(key, token);
       }
     } catch (e) {
       debugPrint('Save session token failed: $e');

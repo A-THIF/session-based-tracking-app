@@ -4,7 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+import 'secure_store.dart';
 import '../config/constants.dart';
 import '../utils/route_metrics.dart';
 
@@ -110,8 +110,8 @@ class RoutingService {
   Future<String?> _sessionToken(String? code) async {
     if (code == null || code.isEmpty) return null;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      return prefs.getString('session_token_$code');
+      // F-05: session credentials live in Keystore-backed secure storage.
+      return await SecureStore.instance.read('session_token_$code');
     } catch (_) {
       return null;
     }

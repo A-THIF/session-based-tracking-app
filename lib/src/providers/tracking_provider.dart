@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import '../services/ably_service.dart';
+import '../services/location_message_validator.dart';
 import '../services/routing_service.dart';
 import 'session_provider.dart';
 import '../utils/navigation_utils.dart';
@@ -406,15 +407,29 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
         }
         if (msg.name != 'location_update' || msg.data == null) return;
 
-        final raw = Map<String, dynamic>.from(msg.data as Map);
-        final senderId = (raw['deviceId'] ?? '').toString();
+        // TRC-05: identify the sender from the authenticated Ably clientId
+        // (bound to the per-member token), never from payload `deviceId`.
+        final update = validateLocationUpdateMessage(
+          authenticatedClientId: msg.clientId,
+          data: msg.data,
+          selfDeviceId: myDeviceId,
+          authorizedMemberIds: _authorizedLocationMemberIds(
+            ref.read(sessionProvider),
+          ),
+        );
+        if (update == null) {
+          debugPrint(
+            '[LiveTracking] Rejected location_update '
+            '(sender=${msg.clientId ?? 'unknown'})',
+          );
+          return;
+        }
 
-        if (senderId == myDeviceId) return;
-
-        final rawLat = (raw['lat'] as num).toDouble();
-        final rawLng = (raw['lng'] as num).toDouble();
-        final rawHeading = (raw['heading'] as num?)?.toDouble() ?? 0.0;
-        final rawSpeed = (raw['speed'] as num?)?.toDouble() ?? 0.0;
+        final senderId = update.senderId;
+        final rawLat = update.latitude;
+        final rawLng = update.longitude;
+        final rawHeading = update.heading;
+        final rawSpeed = update.speed;
         final peerSpeedKmh = (rawSpeed < 0 ? 0.0 : rawSpeed) * 3.6;
         // Peer filter initialization using reset()
         if (_peerLatFilter == null || _peerLngFilter == null) {
@@ -451,6 +466,26 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
         debugPrint('[PeerListener] Stream error: $err');
       },
     );
+  }
+
+  /// Member ids allowed to publish locations for this receiver.
+  ///
+  /// Hosts always hold the authoritative participant list (seeded at init and
+  /// kept live by `participant_status` events), so pending/rejected/left
+  /// devices are rejected client-side too. Guests do not receive the
+  /// host-only participant list and return null here; their protection is
+  /// Ably token issuance, which grants location-channel capabilities only to
+  /// approved members and binds each token to that member's own clientId.
+  Set<String>? _authorizedLocationMemberIds(SessionState session) {
+    final allowed = normalizeMemberIds(
+      session.participants
+          .where(
+            (p) => p.status == 'approved' || p.status == 'disconnected',
+          )
+          .map((p) => p.deviceId),
+    );
+    if (allowed.isNotEmpty) return allowed;
+    return session.isHost ? <String>{} : null;
   }
 
   void _startWatchdog(String sessionCode) {

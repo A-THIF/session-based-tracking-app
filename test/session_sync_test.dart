@@ -142,8 +142,11 @@ class _SyncFakeAbly extends AblyService {
 
   void setPublishCapability(bool value) => _canPublish = value;
 
+  int disposeCalls = 0;
+
   @override
   void dispose() {
+    disposeCalls++;
     _initialized = false;
     _canPublish = false;
   }
@@ -541,6 +544,87 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
 
       expect(container.read(sessionProvider).status, SessionStatus.terminated);
+    });
+  });
+
+  group('F-02 revocation stops publishing immediately', () {
+    test('guest rejected while tracking stops background GPS and Ably', () async {
+      final api = _SyncFakeApi();
+      final ablyService = _SyncFakeAbly();
+      final backgroundCommands = <String>[];
+      final background = BackgroundTracking(
+        send: (method, [args]) => backgroundCommands.add(method),
+      );
+      final container = ProviderContainer(
+        overrides: [
+          ablyServiceProvider.overrideWithValue(ablyService),
+          backgroundTrackingProvider.overrideWithValue(background),
+          sessionProvider.overrideWith((ref) => SessionNotifier(api, ref)),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(sessionProvider.notifier).joinSession('ABC123');
+      ablyService.emitMessage('participant_status', {
+        'deviceId': 'guest-1',
+        'name': 'Tester',
+        'status': 'approved',
+      });
+      ablyService.emitMessage('session_state', {'state': 'started'});
+      await _pumpEvents();
+      expect(container.read(sessionProvider).status, SessionStatus.tracking);
+
+      ablyService.emitMessage('participant_status', {
+        'deviceId': 'guest-1',
+        'name': 'Tester',
+        'status': 'rejected',
+      });
+      await _pumpEvents();
+
+      final state = container.read(sessionProvider);
+      expect(state.participantStatus, 'rejected');
+      expect(state.status, SessionStatus.terminated);
+      expect(backgroundCommands, contains('stopService'));
+      expect(ablyService.disposeCalls, greaterThan(0));
+    });
+
+    test('rejection addressed to another device does not stop this guest',
+        () async {
+      final api = _SyncFakeApi();
+      final ablyService = _SyncFakeAbly();
+      final backgroundCommands = <String>[];
+      final background = BackgroundTracking(
+        send: (method, [args]) => backgroundCommands.add(method),
+      );
+      final container = ProviderContainer(
+        overrides: [
+          ablyServiceProvider.overrideWithValue(ablyService),
+          backgroundTrackingProvider.overrideWithValue(background),
+          sessionProvider.overrideWith((ref) => SessionNotifier(api, ref)),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(sessionProvider.notifier).joinSession('ABC123');
+      ablyService.emitMessage('participant_status', {
+        'deviceId': 'guest-1',
+        'name': 'Tester',
+        'status': 'approved',
+      });
+      ablyService.emitMessage('session_state', {'state': 'started'});
+      await _pumpEvents();
+      expect(container.read(sessionProvider).status, SessionStatus.tracking);
+
+      ablyService.emitMessage('participant_status', {
+        'deviceId': 'someone-else',
+        'name': 'Other',
+        'status': 'rejected',
+      });
+      await _pumpEvents();
+
+      expect(container.read(sessionProvider).status, SessionStatus.tracking);
+      expect(backgroundCommands, isEmpty);
+      expect(ablyService.disposeCalls, 0);
     });
   });
 

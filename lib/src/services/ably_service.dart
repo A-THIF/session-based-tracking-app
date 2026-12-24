@@ -237,25 +237,12 @@ class AblyService {
   }
 
   // ── Session state ─────────────────────────────────────────────────────────
-
-  void publishSessionStarted() {
-    _channel
-        ?.publish(name: 'session_state', data: {'state': 'started'})
-        .catchError((Object err) {
-          debugPrint('[AblyService] publishSessionStarted failed: $err');
-        });
-  }
-
-  void publishSessionEnded({String reason = 'host_ended'}) {
-    _channel
-        ?.publish(
-          name: 'session_state',
-          data: {'state': 'ended', 'reason': reason},
-        )
-        .catchError((Object err) {
-          debugPrint('[AblyService] publishSessionEnded failed: $err');
-        });
-  }
+  //
+  // Lifecycle events (`session_state`, `participant_status`) are published
+  // exclusively by the backend (POST /session/start, /session/end, /approve,
+  // /leave, /reconnect and the signed presence webhook). Clients hold no
+  // publish capability on the lifecycle channel, so this service intentionally
+  // exposes no way to publish them — it only subscribes and reads history.
 
   Future<bool> hasSessionStarted() async {
     final history = await getChannelHistory(limit: 1);

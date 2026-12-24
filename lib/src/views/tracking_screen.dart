@@ -165,9 +165,11 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
               'Session Ended',
               style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800),
             ),
-            content: const Text(
-              'The host has ended this tracking session.',
-              style: TextStyle(color: Color(0xFF7A9BC0), fontSize: 13),
+            content: Text(
+              next.participantStatus == 'rejected'
+                  ? 'The host has removed you from this tracking session.'
+                  : 'The host has ended this tracking session.',
+              style: const TextStyle(color: Color(0xFF7A9BC0), fontSize: 13),
             ),
             actions: [
               TextButton(

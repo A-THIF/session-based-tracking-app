@@ -7,6 +7,6 @@ abstract class Env {
   @EnviedField(varName: 'BACKEND_URL')
   static final String backendUrl = _Env.backendUrl;
 
-  @EnviedField(varName: 'STADIA_API_KEY')
-  static final String stadiaApiKey = _Env.stadiaApiKey;
+  // F-11: STADIA_API_KEY was removed from the client. Routing is proxied by
+  // the backend, so no provider key belongs in the app bundle.
 }

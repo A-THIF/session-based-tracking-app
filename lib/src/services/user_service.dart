@@ -1,18 +1,26 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../models/user_model.dart';
 import '../config/constants.dart'; // Make sure this matches your config path
 import 'package:flutter/foundation.dart'; // 🟢 This defines debugPrint
+import 'secure_store.dart';
 
 class UserService {
+  UserService({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+
   // Use your backend URL from AppConfig
   final String _baseUrl = AppConfig.baseUrl;
 
+  // Server-issued proof of identity ownership (TRC-03). Returned once on
+  // first registration; the server stores only its hash.
+  static const _identityTokenKey = 'identity_token';
+
   Future<UserProfile?> getUserProfile() async {
-    final prefs = await SharedPreferences.getInstance();
-    final stored = prefs.getString('user_profile');
+    // F-05: profile (UUID + trace id) is stored in secure storage.
+    final stored = await SecureStore.instance.read('user_profile');
     if (stored == null) return null;
     return UserProfile.fromJson(jsonDecode(stored));
   }
@@ -20,7 +28,7 @@ class UserService {
   Future<List<String>> fetchUsernameSuggestions() async {
   try {
     // 🟢 CHANGED: Removed /username/ from the path to match your backend routes
-    final response = await http.get(
+    final response = await _client.get(
       Uri.parse('$_baseUrl/user/suggestions'), 
     ).timeout(const Duration(seconds: 5));
 
@@ -38,28 +46,42 @@ class UserService {
   // lib/src/services/user_service.dart
 
 Future<UserProfile> claimIdentity(String username) async {
-  final prefs = await SharedPreferences.getInstance();
-  
-  // 1. Get or Create UUID
-  String? uuid = prefs.getString('user_uuid');
+  // 1. Get or Create UUID (F-05: stored in secure storage)
+  String? uuid = await SecureStore.instance.read('user_uuid');
   if (uuid == null) {
     uuid = const Uuid().v4();
-    await prefs.setString('user_uuid', uuid);
+    await SecureStore.instance.write('user_uuid', uuid);
   }
 
-  // 2. Make the request
-  final response = await http.post(
-    Uri.parse('$_baseUrl/user/identity'),
-    headers: {'Content-Type': 'application/json'},
-    body: jsonEncode({'uuid': uuid, 'username': username}),
-  );
+  final storedIdentityToken = await SecureStore.instance.read(_identityTokenKey);
 
-  final data = jsonDecode(response.body);
+  // 2. Make the request. Updates to an existing identity must carry the
+  // identity token issued at first registration; the UUID alone is public.
+  final response = await _client.post(
+    Uri.parse('$_baseUrl/user/identity'),
+    headers: {
+      'Content-Type': 'application/json',
+      if (storedIdentityToken != null && storedIdentityToken.isNotEmpty)
+        'x-identity-token': storedIdentityToken,
+    },
+    body: jsonEncode({'uuid': uuid, 'username': username}),
+  ).timeout(const Duration(seconds: 10));
+
+  final Map<String, dynamic> data;
+  try {
+    data = jsonDecode(response.body) as Map<String, dynamic>;
+  } catch (_) {
+    throw Exception('CLAIM_FAILED');
+  }
 
   // 3. Check for Success
   if (response.statusCode == 200 && data['success'] == true) {
     final userMap = data['user'];
-    
+    final issuedToken = data['identityToken'];
+    if (issuedToken is String && issuedToken.isNotEmpty) {
+      await SecureStore.instance.write(_identityTokenKey, issuedToken);
+    }
+
     // 🟢 CRITICAL CHANGE HERE: 
     // Your log says the backend returns 'id'. We must map it to 'uuid'.
     final profile = UserProfile(
@@ -69,21 +91,23 @@ Future<UserProfile> claimIdentity(String username) async {
     );
 
     // 4. Save and return
-    await prefs.setString('user_profile', jsonEncode(profile.toJson()));
+    await SecureStore.instance.write('user_profile', jsonEncode(profile.toJson()));
     return profile;
   } else {
     // This helps debug exactly what went wrong if it fails again
-    debugPrint("Backend Error: ${response.body}");
+    debugPrint("Backend Error: status=${response.statusCode}");
+    if (response.statusCode == 409) {
+      throw Exception('USERNAME_TAKEN');
+    }
     throw Exception('CLAIM_FAILED');
   }
 }
 
   Future<void> sendPulse() async {
-    final prefs = await SharedPreferences.getInstance();
-    final uuid = prefs.getString('user_uuid');
+    final uuid = await SecureStore.instance.read('user_uuid');
     if (uuid == null) return;
 
-    await http.post(
+    await _client.post(
       Uri.parse('$_baseUrl/user/pulse'),
       headers: {'Content-Type': 'application/json'},
       body: jsonEncode({'uuid': uuid}),

@@ -10,6 +10,7 @@ import 'package:ably_flutter/ably_flutter.dart' as ably;
 import 'ably_channels.dart';
 import 'ably_capabilities.dart';
 import 'ably_token_details.dart';
+import 'session_control.dart';
 
 Future<void> initializeService() async {
   final service = FlutterBackgroundService();
@@ -51,6 +52,7 @@ void onStart(ServiceInstance service) async {
   ably.Realtime? realtime;
   ably.RealtimeChannel? channel;
   StreamSubscription<Position>? positionSub;
+  StreamSubscription<ably.Message>? lifecycleSub;
 
   // Bumped by every start/stop. An in-flight start compares its own value
   // against this to detect that it was superseded (stop, or a newer start)
@@ -74,16 +76,23 @@ void onStart(ServiceInstance service) async {
     generation++;
     await positionSub?.cancel();
     positionSub = null;
+    await lifecycleSub?.cancel();
+    lifecycleSub = null;
     await closeConnection();
   }
 
-  service.on('stopService').listen((event) async {
+  /// Stops all publishing and tears down the foreground service.
+  Future<void> stopAndShutdown() async {
     await stopTracking();
     try {
       await service.stopSelf();
     } catch (e) {
       debugPrint('[BackgroundService] stopSelf failed: $e');
     }
+  }
+
+  service.on('stopService').listen((event) async {
+    await stopAndShutdown();
   });
 
   service.on('startTracking').listen((event) async {
@@ -118,6 +127,11 @@ void onStart(ServiceInstance service) async {
         headers: {'x-session-token': sessionToken},
       );
       if (tokenResponse.statusCode != 200) {
+        // F-02: rejected/left/ended sessions are permanent denials. Signal
+        // them distinctly so token renewal stops GPS instead of retrying.
+        if (isPermanentAuthDeniedStatus(tokenResponse.statusCode)) {
+          throw BackgroundAuthDenied(tokenResponse.statusCode);
+        }
         throw Exception(
           'Background /auth failed HTTP ${tokenResponse.statusCode}: ${tokenResponse.body}',
         );
@@ -143,9 +157,7 @@ void onStart(ServiceInstance service) async {
       // Reconnect with the held credential to restore approval, then refetch
       // once. If access is still insufficient, throw instead of publishing.
       if (!allowRestore) {
-        throw Exception(
-          'Background location publishing not authorized for $sessionCode',
-        );
+        throw const BackgroundAuthDenied(403);
       }
 
       try {
@@ -169,9 +181,7 @@ void onStart(ServiceInstance service) async {
       } catch (e) {
         debugPrint('[BackgroundService] Reconnect restore failed: $e');
       }
-      throw Exception(
-        'Background location publishing not authorized for $sessionCode',
-      );
+      throw const BackgroundAuthDenied(403);
     }
 
     try {
@@ -184,7 +194,17 @@ void onStart(ServiceInstance service) async {
       opts.clientId = deviceId;
       opts.authCallback = (ably.TokenParams params) async {
         debugPrint('[BackgroundService] Token renewal triggered');
-        return await fetchAblyToken();
+        try {
+          return await fetchAblyToken();
+        } on BackgroundAuthDenied catch (err) {
+          // Access was revoked (rejected/left/ended): stop publishing now
+          // rather than waiting for the failed renewal to unwind.
+          debugPrint(
+            '[BackgroundService] Token renewal denied (HTTP ${err.statusCode}); stopping tracking',
+          );
+          unawaited(stopAndShutdown());
+          rethrow;
+        }
       };
 
       final ably.Realtime connection = ably.Realtime(options: opts);
@@ -196,6 +216,29 @@ void onStart(ServiceInstance service) async {
       }
 
       channel = connection.channels.get(locationChannelName(sessionCode));
+
+      // F-02: watch backend-published lifecycle events. Even when the UI
+      // isolate is gone, a remote end or this device's rejection stops GPS
+      // and Ably immediately instead of publishing until token expiry.
+      final lifecycleChannel = connection.channels.get(
+        lifecycleChannelName(sessionCode),
+      );
+      await lifecycleSub?.cancel();
+      lifecycleSub = lifecycleChannel.subscribe().listen((message) {
+        if (myGeneration != generation) return;
+        if (!isTerminalLifecycleMessage(
+          name: message.name,
+          data: message.data,
+          deviceId: deviceId,
+        )) {
+          return;
+        }
+        debugPrint(
+          '[BackgroundService] Terminal lifecycle event ${message.name}; stopping tracking',
+        );
+        unawaited(stopAndShutdown());
+      });
+
       debugPrint(
         '[BackgroundService] Connected as $deviceId on ${locationChannelName(sessionCode)}',
       );

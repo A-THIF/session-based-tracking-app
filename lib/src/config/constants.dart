@@ -5,7 +5,7 @@ enum MapTheme { dark, light }
 class AppConfig {
   // 🟢 FIXED: Use the obfuscated Env variable, don't hardcode!
   static final String baseUrl = Env.backendUrl;
-  static final String stadiaApiKey = Env.stadiaApiKey;
+  // F-11: provider API keys stay on the backend only; nothing client-side.
 
   /// Geoapify map style served by our backend.
   ///
