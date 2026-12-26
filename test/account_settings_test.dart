@@ -107,18 +107,30 @@ void main() {
 
   group('RouteRequestTracker & driving fallback ETA (reqs 7 & 8)', () {
     test('ignores late route responses from previous travel mode', () {
-      final tracker = RouteRequestTracker(activeMode: TravelMode.walking);
+      final tracker = RouteRequestTracker(
+        activeMode: TravelMode.walking,
+        activePeerId: 'peer-1',
+      );
       final walkingReq = tracker.startRequest();
-      expect(tracker.isCurrent(walkingReq.seq, walkingReq.mode), true);
+      expect(
+        tracker.isCurrent(walkingReq.seq, walkingReq.mode, walkingReq.peerId),
+        true,
+      );
 
       // User quickly switches to driving and fires a new request
       tracker.switchMode(TravelMode.driving);
       final drivingReq = tracker.startRequest();
 
       // Late walking response arrives
-      expect(tracker.isCurrent(walkingReq.seq, walkingReq.mode), false);
+      expect(
+        tracker.isCurrent(walkingReq.seq, walkingReq.mode, walkingReq.peerId),
+        false,
+      );
       // Current driving response is accepted
-      expect(tracker.isCurrent(drivingReq.seq, drivingReq.mode), true);
+      expect(
+        tracker.isCurrent(drivingReq.seq, drivingReq.mode, drivingReq.peerId),
+        true,
+      );
     });
 
     test('driving mode with straight-line fallback shows ETA unavailable', () {
@@ -180,6 +192,35 @@ void main() {
         clearSavedCode: (_) async => fail('Should not clear valid rejoin code'),
       );
       expect(locked, true);
+    });
+
+    test('keeps rejoin code on 401, 403, 500, and network errors', () async {
+      for (final code in [401, 403, 500]) {
+        String? saved = 'KEEP12';
+        final locked = await SessionNotifier.hasActiveOrValidRejoinSession(
+          const SessionState(status: SessionStatus.idle),
+          readSavedCode: () async => saved,
+          readDeviceId: () async => '11111111-1111-4111-8111-111111111111',
+          fetchSessionStatus: (_, _) async =>
+              {'success': false, 'statusCode': code},
+          clearSavedCode: (_) async =>
+              fail('Should not clear rejoin code on HTTP $code'),
+        );
+        expect(locked, true);
+        expect(saved, 'KEEP12');
+      }
+
+      String? saved = 'KEEP12';
+      final lockedOnErr = await SessionNotifier.hasActiveOrValidRejoinSession(
+        const SessionState(status: SessionStatus.idle),
+        readSavedCode: () async => saved,
+        readDeviceId: () async => '11111111-1111-4111-8111-111111111111',
+        fetchSessionStatus: (_, _) async => throw Exception('SocketException'),
+        clearSavedCode: (_) async =>
+            fail('Should not clear rejoin code on network error'),
+      );
+      expect(lockedOnErr, true);
+      expect(saved, 'KEEP12');
     });
   });
 

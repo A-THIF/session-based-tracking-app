@@ -6,11 +6,13 @@ import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
+import 'package:latlong2/latlong.dart';
 import 'package:ably_flutter/ably_flutter.dart' as ably;
 import 'ably_channels.dart';
 import 'ably_capabilities.dart';
 import 'ably_token_details.dart';
 import 'session_control.dart';
+import '../utils/location_gate.dart';
 
 Future<void> initializeService() async {
   final service = FlutterBackgroundService();
@@ -81,6 +83,10 @@ void onStart(ServiceInstance service) async {
     await closeConnection();
   }
 
+  // Last accepted position carried back to the foreground isolate on resume.
+  LatLng? lastAcceptedPos;
+  double lastAcceptedAccuracy = kMinStationaryRadiusMeters;
+
   /// Stops all publishing and tears down the foreground service.
   Future<void> stopAndShutdown() async {
     await stopTracking();
@@ -91,6 +97,17 @@ void onStart(ServiceInstance service) async {
     }
   }
 
+  service.on('pausePublishing').listen((event) async {
+    if (lastAcceptedPos != null) {
+      service.invoke('lastAcceptedPosition', {
+        'lat': lastAcceptedPos!.latitude,
+        'lng': lastAcceptedPos!.longitude,
+        'accuracy': lastAcceptedAccuracy,
+      });
+    }
+    await stopTracking();
+  });
+
   service.on('stopService').listen((event) async {
     await stopAndShutdown();
   });
@@ -100,6 +117,10 @@ void onStart(ServiceInstance service) async {
     final String? deviceId = event?['deviceId'];
     final String? backendUrl = event?['backendUrl'];
     final String? sessionToken = event?['sessionToken'];
+    final double? initialLat = (event?['initialLat'] as num?)?.toDouble();
+    final double? initialLng = (event?['initialLng'] as num?)?.toDouble();
+    final double? initialAccuracy =
+        (event?['initialAccuracy'] as num?)?.toDouble();
 
     if (sessionCode == null || deviceId == null || backendUrl == null) return;
     if (sessionToken == null || sessionToken.isEmpty) {
@@ -278,26 +299,75 @@ void onStart(ServiceInstance service) async {
           );
 
     int consecutivePublishFailures = 0;
+    final locationGate = LocationGate();
+    LatLng? lastBgPos;
+    if (initialLat != null && initialLng != null) {
+      final seeded = LatLng(initialLat, initialLng);
+      final acc = initialAccuracy ?? kMinStationaryRadiusMeters;
+      locationGate.seed(seeded, accuracy: acc);
+      lastBgPos = seeded;
+      lastAcceptedPos = seeded;
+      lastAcceptedAccuracy = acc;
+    }
     positionSub =
         Geolocator.getPositionStream(
           locationSettings: locationSettings,
         ).listen((position) {
-          // 🟢 LOGIC: Google-style adaptive polling
-          // If we are moving fast (> 4m/s or ~15km/h), we ensure Ably fires immediately.
-          // The distanceFilter is 0, so we just publish every valid tick.
-
-          // Packet arriving after stop/restart must not be published.
           final ably.RealtimeChannel? current = channel;
           if (current == null || myGeneration != generation) return;
+
+          final gateRes = locationGate.process(
+            latitude: position.latitude,
+            longitude: position.longitude,
+            accuracy: position.accuracy,
+            speedMps: position.speed,
+          );
+
+          if (!gateRes.accepted || gateRes.position == null) {
+            if (kDebugMode) {
+              debugPrint(
+                '[GPS_RAW] time=${position.timestamp.toIso8601String()} '
+                'lat=${position.latitude.toStringAsFixed(6)} '
+                'lng=${position.longitude.toStringAsFixed(6)} '
+                'accuracy=${position.accuracy.toStringAsFixed(1)}m '
+                'speed=${position.speed.toStringAsFixed(2)}m/s '
+                'moved=false (rejected_accuracy)',
+              );
+            }
+            return;
+          }
+
+          final me = gateRes.position!;
+          if (kDebugMode) {
+            final moved = lastBgPos == null ||
+                lastBgPos!.latitude != me.latitude ||
+                lastBgPos!.longitude != me.longitude;
+            debugPrint(
+              '[GPS_RAW] time=${position.timestamp.toIso8601String()} '
+              'lat=${position.latitude.toStringAsFixed(6)} '
+              'lng=${position.longitude.toStringAsFixed(6)} '
+              'accuracy=${position.accuracy.toStringAsFixed(1)}m '
+              'speed=${position.speed.toStringAsFixed(2)}m/s '
+              'moved=$moved',
+            );
+          }
+          lastBgPos = me;
+          lastAcceptedPos = me;
+          lastAcceptedAccuracy = gateRes.accuracy;
+          service.invoke('lastAcceptedPosition', {
+            'lat': me.latitude,
+            'lng': me.longitude,
+            'accuracy': gateRes.accuracy,
+          });
 
           final publish = current.publish(
             name: 'location_update',
             data: {
-              'lat': position.latitude,
-              'lng': position.longitude,
+              'lat': me.latitude,
+              'lng': me.longitude,
               'deviceId': deviceId,
-              'heading': position.heading, // 🟢 Added heading
-              'speed': position.speed, // 🟢 Added raw speed (m/s)
+              'heading': position.heading,
+              'speed': gateRes.isStationary ? 0.0 : position.speed,
             },
           );
           publish.then((_) {

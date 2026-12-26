@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:latlong2/latlong.dart';
 import '../models/session_model.dart';
 import '../providers/session_provider.dart';
 import '../providers/tracking_provider.dart';
@@ -26,10 +29,16 @@ class TrackingScreen extends ConsumerStatefulWidget {
   ConsumerState<TrackingScreen> createState() => _TrackingScreenState();
 }
 
-class _TrackingScreenState extends ConsumerState<TrackingScreen> {
+class _TrackingScreenState extends ConsumerState<TrackingScreen>
+    with WidgetsBindingObserver {
   BackgroundTracking? _backgroundTracking;
-  bool _backgroundStarted = false;
+  StreamSubscription<Map<String, dynamic>?>? _bgPosSub;
+  LatLng? _lastBgPos;
+  double? _lastBgAccuracy;
   DateTime? _lastBackPress;
+
+  /// Monotonic counter invalidating superseded foreground/background handovers.
+  int _lifecycleSeq = 0;
 
   /// Pending rejoin requests already surfaced to the host this screen.
   final Set<String> _shownRequests = {};
@@ -37,7 +46,20 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
   @override
   void initState() {
     super.initState();
-    Future.microtask(_maybeStartBackgroundService);
+    WidgetsBinding.instance.addObserver(this);
+    _backgroundTracking = ref.read(backgroundTrackingProvider);
+    _bgPosSub =
+        FlutterBackgroundService().on('lastAcceptedPosition').listen((event) {
+      if (event == null) return;
+      final lat = (event['lat'] as num?)?.toDouble();
+      final lng = (event['lng'] as num?)?.toDouble();
+      final acc = (event['accuracy'] as num?)?.toDouble();
+      if (lat != null && lng != null) {
+        _lastBgPos = LatLng(lat, lng);
+        _lastBgAccuracy = acc;
+      }
+    });
+    Future.microtask(_ensureInitialPublisherOwner);
     Future.microtask(_refreshHostParticipants);
   }
 
@@ -50,39 +72,96 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
 
   @override
   void dispose() {
+    _lifecycleSeq++;
+    _bgPosSub?.cancel();
+    _bgPosSub = null;
+    WidgetsBinding.instance.removeObserver(this);
     // Safety net: whatever route change tore this screen down, this device
     // must not keep collecting or publishing session locations afterwards.
     _backgroundTracking?.stop();
     super.dispose();
   }
 
-  Future<void> _maybeStartBackgroundService() async {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted) return;
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _activateForegroundPublisher();
+        break;
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _activateBackgroundPublisher();
+        break;
+      case AppLifecycleState.inactive:
+        // Transient (notification shade / app switcher); keep current owner.
+        break;
+    }
+  }
+
+  Future<void> _ensureInitialPublisherOwner() async {
+    if (!mounted) return;
+    // Android 12/14+: start the foreground service while the app is visible
+    // (in standby, not publishing) so pausing never throws
+    // ForegroundServiceStartNotAllowedException.
+    await _backgroundTracking?.ensureStarted();
+    if (!mounted) return;
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      await _activateBackgroundPublisher();
+    } else {
+      await _activateForegroundPublisher();
+    }
+  }
+
+  /// Ensures foreground is the sole publisher: pauses background publishing
+  /// (keeping the Android 12/14+ service alive in standby), then enables
+  /// foreground publishing seeded with the background's last accepted fix.
+  Future<void> _activateForegroundPublisher() async {
+    final seq = ++_lifecycleSeq;
+    await _backgroundTracking?.pause();
+    if (!mounted || seq != _lifecycleSeq) return;
+    if (ref.read(sessionProvider).status != SessionStatus.tracking) return;
+    ref.read(liveTrackingProvider.notifier).setForegroundPublishing(
+          true,
+          seedPosition: _lastBgPos,
+          seedAccuracy: _lastBgAccuracy,
+        );
+  }
+
+  /// Ensures background is the sole publisher: stops foreground first, then
+  /// tells the already-running background service to publish, seeded with
+  /// the foreground's last accepted fix.
+  Future<void> _activateBackgroundPublisher() async {
+    final seq = ++_lifecycleSeq;
+    final lastData = ref.read(liveTrackingProvider).valueOrNull;
+    final seedPos = lastData?.myPos;
+    final seedAcc = lastData?.myAccuracy;
+    ref.read(liveTrackingProvider.notifier).setForegroundPublishing(false);
+
     final session = ref.read(sessionProvider);
     if (session.status != SessionStatus.tracking ||
         session.deviceId == null ||
-        session.session == null ||
-        _backgroundStarted) {
+        session.session == null) {
       return;
     }
-    _backgroundStarted = true;
     final code = session.session!.code;
     final deviceId = session.deviceId!;
     final token = await ApiService().getSessionToken(code);
-    if (!mounted) {
-      _backgroundStarted = false;
-      return;
-    }
+    if (!mounted || seq != _lifecycleSeq) return;
     final current = ref.read(sessionProvider);
-    if (current.status != SessionStatus.tracking) {
-      _backgroundStarted = false;
-      return;
-    }
-    _backgroundTracking = ref.read(backgroundTrackingProvider);
-    await _backgroundTracking!.start(
+    if (current.status != SessionStatus.tracking) return;
+    await _backgroundTracking?.start(
       sessionCode: code,
       deviceId: deviceId,
       backendUrl: AppConfig.baseUrl,
       sessionToken: token,
+      initialLat: seedPos?.latitude,
+      initialLng: seedPos?.longitude,
+      initialAccuracy: seedAcc,
     );
   }
 
@@ -344,6 +423,11 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
         error: (err, _) => Scaffold(body: Center(child: Text('Error: $err'))),
         data: (data) {
           final theme = ref.watch(mapThemeProvider);
+          final selectedPeer = data.selectedPeerId != null
+              ? data.peers[data.selectedPeerId]
+              : null;
+          final displayPeerName = selectedPeer?.name ??
+              (data.peers.isNotEmpty ? 'Select a person' : peerName);
           return Scaffold(
             backgroundColor: const Color(0xFF0F172A),
             body: Stack(
@@ -351,7 +435,10 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                 // 1. MAP
                 MapViewWidget(
                   myPos: data.myPos,
+                  myAccuracy: data.myAccuracy,
                   peerPos: data.peerPos,
+                  peers: data.peers,
+                  selectedPeerId: data.selectedPeerId,
                   myHeading: data.myHeading,
                   peerHeading: data.peerHeading,
                   mySpeedKmh: data.mySpeedKmh,
@@ -361,22 +448,76 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                   peerTimeout: data.isPeerTimeout,
                   isGpsLost: data.isGpsLost,
                   myUsername: myDisplayName,
-                  peerName: peerName,
+                  peerName: displayPeerName,
+                  onPeerTap: (deviceId) => ref
+                      .read(liveTrackingProvider.notifier)
+                      .selectPeer(deviceId),
                   onGesture: () => ref
                       .read(mapNavigationProvider.notifier)
                       .resetToOverview(byGesture: true),
                 ),
 
-                // 2. PROXIMITY CARD
+                // 2. PROXIMITY CARD (+ peer name list for overlapping markers)
                 Positioned(
                   left: 16,
                   right: 16,
                   bottom: 28,
-                  child: ProximityInfoWidget(
-                    distance: data.distanceLabel,
-                    eta: data.etaLabel,
-                    myName: myDisplayName,
-                    peerName: peerName,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (data.peers.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: data.peers.values.map((peer) {
+                                final isSelected =
+                                    peer.deviceId == data.selectedPeerId;
+                                final dotColor = Color(peer.colorValue);
+                                return Padding(
+                                  padding: const EdgeInsets.only(right: 8),
+                                  child: ChoiceChip(
+                                    avatar: CircleAvatar(
+                                      backgroundColor: dotColor,
+                                      radius: 6,
+                                    ),
+                                    label: Text(
+                                      peer.name,
+                                      style: TextStyle(
+                                        color: isSelected
+                                            ? Colors.white
+                                            : const Color(0xFFC1C6D5),
+                                        fontWeight: isSelected
+                                            ? FontWeight.w700
+                                            : FontWeight.w500,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                    selected: isSelected,
+                                    selectedColor:
+                                        dotColor.withValues(alpha: 0.35),
+                                    backgroundColor: const Color(0xFF1E293B),
+                                    side: BorderSide(
+                                      color: isSelected
+                                          ? Colors.white
+                                          : const Color(0xFF334155),
+                                    ),
+                                    onSelected: (_) => ref
+                                        .read(liveTrackingProvider.notifier)
+                                        .selectPeer(peer.deviceId),
+                                  ),
+                                );
+                              }).toList(),
+                            ),
+                          ),
+                        ),
+                      ProximityInfoWidget(
+                        distance: data.distanceLabel,
+                        eta: data.etaLabel,
+                        myName: myDisplayName,
+                        peerName: displayPeerName,
                     mySpeed: data.mySpeedKmh,
                     peerSpeed: data.peerSpeedKmh,
                     peerConnected: !data.isPeerTimeout,
@@ -410,6 +551,8 @@ class _TrackingScreenState extends ConsumerState<TrackingScreen> {
                         ),
                       );
                     },
+                      ),
+                    ],
                   ),
                 ),
 

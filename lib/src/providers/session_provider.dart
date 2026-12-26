@@ -142,6 +142,16 @@ class SessionNotifier extends StateNotifier<SessionState> {
     return prefs.getString(_kActiveSessionKey);
   }
 
+  /// Clears a saved rejoin session code and its stored token from disk.
+  static Future<void> discardSavedSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_kActiveSessionKey);
+    if (saved != null && saved.trim().isNotEmpty) {
+      await ApiService().clearSessionToken(saved.trim().toUpperCase());
+    }
+    await prefs.remove(_kActiveSessionKey);
+  }
+
   /// Checks whether [sessionState] is active or has a still-valid rejoinable
   /// session on disk. If a saved rejoin code is found while [sessionState] is
   /// idle/terminated/error, validates it with the backend and clears the stale
@@ -185,11 +195,11 @@ class SessionNotifier extends StateNotifier<SessionState> {
       if (statusRes['success'] == true) {
         return true;
       }
-      if (codeNum == 404 || codeNum == 410 || codeNum == 403 || codeNum == 401) {
+      if (codeNum == 404 || codeNum == 410) {
         await clearFn(normalized);
         return false;
       }
-      // Transient network / 5xx error: keep locked rather than risking reset mid-session.
+      // Auth (401/403), 5xx, or transient network errors: keep the rejoin code.
       return true;
     } catch (_) {
       return true;

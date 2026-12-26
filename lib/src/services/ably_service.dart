@@ -116,6 +116,7 @@ class AblyService {
 
       final opts = ably.ClientOptions();
       opts.clientId = deviceId;
+      opts.echoMessages = false;
       opts.authCallback = authCallback;
 
       _realtime = ably.Realtime(options: opts);
@@ -262,8 +263,59 @@ class AblyService {
 
   // ── Presence ──────────────────────────────────────────────────────────────
 
+  static const Duration _kPresenceLocationInterval = Duration(seconds: 10);
+  DateTime? _lastPresenceLocationUpdate;
+
   Future<void> enterPresence(String deviceName) async {
     await _channel?.presence.enter(deviceName);
+  }
+
+  /// Updates this member's last known position in Ably presence data on the
+  /// restricted location channel (`session_{code}_location`), throttled to at
+  /// most once every 10 seconds so late approved joiners see stationary
+  /// members while pending/removed/departed guests cannot read it.
+  Future<void> updatePresenceLocation({
+    required double lat,
+    required double lng,
+    required double accuracy,
+  }) async {
+    final channel = _resolveLocationChannel();
+    if (channel == null) return;
+    final now = DateTime.now();
+    if (_lastPresenceLocationUpdate != null &&
+        now.difference(_lastPresenceLocationUpdate!) <
+            _kPresenceLocationInterval) {
+      return;
+    }
+    _lastPresenceLocationUpdate = now;
+    try {
+      await channel.presence.update({
+        'lat': lat,
+        'lng': lng,
+        'accuracy': accuracy,
+        'ts': now.millisecondsSinceEpoch,
+      });
+    } catch (e) {
+      debugPrint('[AblyService] Presence location update failed: $e');
+    }
+  }
+
+  Future<List<ably.PresenceMessage>> getLocationPresenceMembers() async {
+    final channel = _resolveLocationChannel();
+    if (channel == null) return const [];
+    try {
+      return await channel.presence.get();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  StreamSubscription<ably.PresenceMessage>? subscribeToLocationPresence(
+    Function(ably.PresenceMessage) callback,
+  ) {
+    final channel = _resolveLocationChannel();
+    if (channel == null) return null;
+    return channel.presence.subscribe().listen(callback);
   }
 
   StreamSubscription<ably.PresenceMessage>? subscribeToPresence(

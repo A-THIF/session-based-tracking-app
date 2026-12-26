@@ -29,12 +29,33 @@ class BackgroundTracking {
   /// Whether this isolate believes background tracking is active.
   bool get isRunning => _running;
 
-  /// Tells the background isolate to start pushing GPS updates for [sessionCode].
+  /// Ensures the Android foreground service is started while the app is still
+  /// visible (required on Android 12/14+ to avoid
+  /// `ForegroundServiceStartNotAllowedException` when paused). Does NOT start
+  /// GPS publishing until [start] is called.
+  Future<void> ensureStarted() async {
+    try {
+      final service = FlutterBackgroundService();
+      final isRunning = await service.isRunning();
+      if (!isRunning) {
+        await service.startService();
+      }
+    } catch (e) {
+      debugPrint('[BackgroundTracking] ensureStarted failed: $e');
+    }
+  }
+
+  /// Tells the already-running background isolate to start pushing GPS updates
+  /// for [sessionCode], seeded with [initialLat]/[initialLng] from the
+  /// foreground publisher so a poor first fix after handover is rejected.
   Future<void> start({
     required String sessionCode,
     required String deviceId,
     required String backendUrl,
     String? sessionToken,
+    double? initialLat,
+    double? initialLng,
+    double? initialAccuracy,
   }) async {
     _running = true;
     _send('startTracking', {
@@ -43,7 +64,22 @@ class BackgroundTracking {
       'backendUrl': backendUrl,
       if (sessionToken != null && sessionToken.isNotEmpty)
         'sessionToken': sessionToken,
+      if (initialLat != null) 'initialLat': initialLat,
+      if (initialLng != null) 'initialLng': initialLng,
+      if (initialAccuracy != null) 'initialAccuracy': initialAccuracy,
     });
+  }
+
+  /// Pauses GPS collection and Ably publishing inside the background isolate
+  /// without stopping the foreground service (keeps Android 12/14+ handover
+  /// safe on the next pause).
+  Future<void> pause() async {
+    _running = false;
+    try {
+      _send('pausePublishing');
+    } catch (e) {
+      debugPrint('[BackgroundTracking] pause command failed: $e');
+    }
   }
 
   /// Stops GPS collection and Ably publishing inside the background isolate.

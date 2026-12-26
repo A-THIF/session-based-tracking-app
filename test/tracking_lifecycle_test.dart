@@ -202,4 +202,43 @@ void main() {
     expect(ably.published, hasLength(2));
     second.close();
   });
+
+  test('foreground publishing handover pauses and resumes without overlap', () async {
+    final container = createContainer();
+    addTearDown(container.dispose);
+
+    final listener = container.listen(liveTrackingProvider, (_, _) {});
+    await container.read(liveTrackingProvider.future);
+    final notifier = container.read(liveTrackingProvider.notifier);
+
+    expect(notifier.isForegroundPublishing, isTrue);
+
+    // Move to background: foreground stops publishing and cancels GPS stream.
+    notifier.setForegroundPublishing(false);
+    await _settle(container);
+    expect(notifier.isForegroundPublishing, isFalse);
+    expect(geolocator.cancelCount, 1);
+
+    geolocator.emit(latitude: 12.91, longitude: 80.21);
+    await _settle(container);
+    expect(ably.published, isEmpty);
+
+    // Resume to foreground: foreground resumes publishing.
+    notifier.setForegroundPublishing(true);
+    await _settle(container);
+    expect(notifier.isForegroundPublishing, isTrue);
+
+    geolocator.emit(latitude: 12.92, longitude: 80.22);
+    await _settle(container);
+    expect(ably.published, hasLength(1));
+
+    // Leaving session cancels foreground publishing permanently.
+    (container.read(sessionProvider.notifier) as _FakeSessionNotifier)
+        .endForTest();
+    await _settle(container);
+    expect(notifier.isForegroundPublishing, isFalse);
+    expect(geolocator.cancelCount, 2);
+
+    listener.close();
+  });
 }

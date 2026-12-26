@@ -6,6 +6,7 @@ import 'package:maplibre/maplibre.dart';
 import '../../config/constants.dart';
 import '../../providers/map_navigation_provider.dart';
 import '../../providers/map_theme_provider.dart';
+import '../../providers/tracking_provider.dart';
 import 'map_marker_animator.dart';
 import 'navigation_pointer.dart';
 import '../route_polyline_widget.dart';
@@ -27,7 +28,10 @@ import '../route_polyline_widget.dart';
 ///   camera back.
 class MapViewWidget extends ConsumerStatefulWidget {
   final LatLng? myPos;
+  final double myAccuracy;
   final LatLng? peerPos;
+  final Map<String, PeerState> peers;
+  final String? selectedPeerId;
   final double myHeading;
   final double peerHeading;
   final double mySpeedKmh;
@@ -39,11 +43,15 @@ class MapViewWidget extends ConsumerStatefulWidget {
   final String myUsername;
   final String peerName;
   final VoidCallback onGesture;
+  final ValueChanged<String>? onPeerTap;
 
   const MapViewWidget({
     super.key,
     required this.myPos,
+    this.myAccuracy = 0,
     required this.peerPos,
+    this.peers = const {},
+    this.selectedPeerId,
     required this.myHeading,
     required this.peerHeading,
     this.mySpeedKmh = 0,
@@ -55,6 +63,7 @@ class MapViewWidget extends ConsumerStatefulWidget {
     required this.myUsername,
     required this.peerName,
     required this.onGesture,
+    this.onPeerTap,
   });
 
   @override
@@ -65,6 +74,8 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
     with TickerProviderStateMixin {
   MarkerAnimState? _myAnim;
   MarkerAnimState? _peerAnim;
+  final Map<String, MarkerAnimState> _peerAnims = {};
+  final Map<String, LatLng> _lastPeerPositions = {};
 
   LatLng? _lastMyPos;
   LatLng? _lastPeerPos;
@@ -105,6 +116,26 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
       }
     }
 
+    // Sync per-peer marker animators for multi-user sessions.
+    final activeIds = widget.peers.keys.toSet();
+    final removedIds =
+        _peerAnims.keys.where((id) => !activeIds.contains(id)).toList();
+    for (final id in removedIds) {
+      _peerAnims.remove(id)?.dispose();
+      _lastPeerPositions.remove(id);
+    }
+    for (final entry in widget.peers.entries) {
+      final id = entry.key;
+      final pos = entry.value.position;
+      if (!_peerAnims.containsKey(id)) {
+        _peerAnims[id] = MarkerAnimState(vsync: this, initial: pos);
+        _lastPeerPositions[id] = pos;
+      } else if (_lastPeerPositions[id] != pos) {
+        _peerAnims[id]!.animateTo(pos);
+        _lastPeerPositions[id] = pos;
+      }
+    }
+
     // First moment both ends are known: fit the camera once. GPS updates
     // after this only animate markers.
     _maybeInitialFit();
@@ -114,19 +145,24 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
   void dispose() {
     _myAnim?.dispose();
     _peerAnim?.dispose();
+    for (final anim in _peerAnims.values) {
+      anim.dispose();
+    }
+    _peerAnims.clear();
     super.dispose();
   }
 
   /// Fits the camera to show both participants and the route between them.
   /// Accounts for the bottom info panel and top controls with appropriate
   /// padding.
-  void _fitCameraToBoth(LatLng myPos, LatLng peerPos, List<LatLng> routePoints) {
+  void _fitCameraToAll(LatLng myPos, LatLng? peerPos, List<LatLng> routePoints) {
     final controller = _controller;
     if (controller == null) return;
 
     final points = <Geographic>[
       _geo(myPos),
-      _geo(peerPos),
+      if (peerPos != null) _geo(peerPos),
+      ...widget.peers.values.map((p) => _geo(p.position)),
       ...routePoints.map(_geo),
     ];
 
@@ -173,9 +209,11 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
     final controller = _controller;
     final my = widget.myPos;
     final peer = widget.peerPos;
-    if (controller == null || my == null || peer == null) return;
+    if (controller == null || my == null || (peer == null && widget.peers.isEmpty)) {
+      return;
+    }
     _initialFitDone = true;
-    _fitCameraToBoth(my, peer, widget.routePoints);
+    _fitCameraToAll(my, peer, widget.routePoints);
   }
 
   @override
@@ -197,10 +235,15 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
           next.recenterTrigger != prev.recenterTrigger;
 
       if (explicit) {
-        if (next.cameraMode == CameraMode.guided && widget.myPos != null) {
-          _moveToGuided(next, widget.myPos!);
-        } else if (widget.myPos != null && widget.peerPos != null) {
-          _fitCameraToBoth(widget.myPos!, widget.peerPos!, widget.routePoints);
+        final selectedPeer = widget.selectedPeerId != null
+            ? widget.peers[widget.selectedPeerId]
+            : null;
+        final guidedTarget = selectedPeer?.position ?? widget.peerPos ?? widget.myPos;
+        if (next.cameraMode == CameraMode.guided && guidedTarget != null) {
+          _moveToGuided(next, guidedTarget);
+        } else if (widget.myPos != null &&
+            (widget.peerPos != null || widget.peers.isNotEmpty)) {
+          _fitCameraToAll(widget.myPos!, widget.peerPos, widget.routePoints);
         } else if (widget.myPos != null) {
           _centerOn(widget.myPos!);
         }
@@ -247,10 +290,23 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
         }
       },
       layers: [
-        ...buildRoutePolylineLayers(
-          widget.routePoints,
-          isFallback: widget.routeIsFallback,
-        ),
+        if (widget.myPos != null && widget.myAccuracy > 0)
+          CircleLayer(
+            points: [
+              Feature(
+                geometry: Point(_geo(widget.myPos!)),
+              ),
+            ],
+            color: Literal(const Color(0xFF4ECDC4).withValues(alpha: 0.14)),
+            radius: Literal(widget.myAccuracy.clamp(6.0, 60.0).toDouble()),
+            strokeColor: Literal(const Color(0xFF4ECDC4).withValues(alpha: 0.45)),
+            strokeWidth: const Literal(1.5),
+          ),
+        if (widget.selectedPeerId != null && widget.routePoints.isNotEmpty)
+          ...buildRoutePolylineLayers(
+            widget.routePoints,
+            isFallback: widget.routeIsFallback,
+          ),
       ],
       children: [
         // Markers are Flutter widgets projected onto the map, so the existing
@@ -259,6 +315,7 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
           animation: Listenable.merge([
             if (_myAnim != null) _myAnim!.controller,
             if (_peerAnim != null) _peerAnim!.controller,
+            ..._peerAnims.values.map((a) => a.controller),
           ]),
           builder: (context, _) {
             return WidgetLayer(
@@ -273,7 +330,25 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
                     // Task 12: isTimeout drives grey color on self-marker
                     isTimeout: widget.isGpsLost,
                   ),
-                if (_peerAnim != null)
+                if (widget.peers.isNotEmpty)
+                  ...widget.peers.values.map((peer) {
+                    final anim = _peerAnims[peer.deviceId];
+                    final pos = anim?.animation.value ?? peer.position;
+                    return _buildMarker(
+                      pos: pos,
+                      type: PuckType.peer,
+                      label: peer.name,
+                      heading: peer.heading,
+                      speedKmh: peer.speedKmh,
+                      isTimeout: peer.isTimeout,
+                      isSelected: peer.deviceId == widget.selectedPeerId,
+                      customColor: Color(peer.colorValue),
+                      onTap: widget.onPeerTap == null
+                          ? null
+                          : () => widget.onPeerTap!(peer.deviceId),
+                    );
+                  })
+                else if (_peerAnim != null)
                   _buildMarker(
                     pos: _peerAnim!.animation.value,
                     type: PuckType.peer,
@@ -305,6 +380,9 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
     required double heading,
     required double speedKmh,
     required bool isTimeout,
+    bool isSelected = false,
+    Color? customColor,
+    VoidCallback? onTap,
   }) {
     final height = type == PuckType.peer ? 100.0 : 80.0;
 
@@ -314,7 +392,17 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
       bearing: heading,
       isTimeout: isTimeout,
       speedKmh: speedKmh,
+      isSelected: isSelected,
+      customColor: customColor,
     );
+
+    final widget = type == PuckType.peer
+        ? AnimatedOpacity(
+            duration: const Duration(milliseconds: 600),
+            opacity: isTimeout ? 0.35 : 1.0,
+            child: puck,
+          )
+        : puck;
 
     return Marker(
       point: _geo(pos),
@@ -325,13 +413,9 @@ class _MapViewWidgetState extends ConsumerState<MapViewWidget>
           ? Alignment.bottomCenter
           : Alignment.center,
       // Ghost effect: peer fades to 0.35 opacity when their signal times out.
-      child: type == PuckType.peer
-          ? AnimatedOpacity(
-              duration: const Duration(milliseconds: 600),
-              opacity: isTimeout ? 0.35 : 1.0,
-              child: puck,
-            )
-          : puck,
+      child: onTap != null
+          ? GestureDetector(onTap: onTap, child: widget)
+          : widget,
     );
   }
 }

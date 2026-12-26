@@ -34,6 +34,12 @@ class NavigationPuck extends StatefulWidget {
   /// For [PuckType.peer] this drives the pin brightness.
   final double speedKmh;
 
+  /// Highlights this peer marker when selected for routing.
+  final bool isSelected;
+
+  /// Optional per-peer marker colour override.
+  final Color? customColor;
+
   const NavigationPuck({
     super.key,
     required this.type,
@@ -41,6 +47,8 @@ class NavigationPuck extends StatefulWidget {
     this.bearing = 0,
     this.isTimeout = false,
     this.speedKmh = 0,
+    this.isSelected = false,
+    this.customColor,
   });
 
   @override
@@ -83,6 +91,7 @@ class _NavigationPuckState extends State<NavigationPuck>
           : const Color(0xFF4ECDC4);
     }
     if (widget.isTimeout) return const Color(0xFFE05252);
+    if (widget.customColor != null) return widget.customColor!;
     return widget.speedKmh >= _kHighSpeedKmh
         ? const Color(0xFFFFAA55)
         : const Color(0xFFFF8C42);
@@ -201,6 +210,20 @@ class _NavigationPuckState extends State<NavigationPuck>
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
                         color: color.withValues(alpha: _haloAnim.value * 0.7),
+                      ),
+                    ),
+
+                  // Selected highlight ring
+                  if (widget.isSelected)
+                    Container(
+                      width: 66,
+                      height: 66,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: Colors.white,
+                          width: 2.5,
+                        ),
                       ),
                     ),
 

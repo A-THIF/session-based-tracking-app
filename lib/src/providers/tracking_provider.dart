@@ -1,16 +1,18 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:ably_flutter/ably_flutter.dart' as ably;
 import '../services/ably_service.dart';
 import '../services/location_message_validator.dart';
 import '../services/routing_service.dart';
 import 'session_provider.dart';
 import 'settings_provider.dart';
+import '../utils/location_gate.dart';
 import '../utils/navigation_utils.dart';
-import '../utils/kalman_filter.dart';
 import '../utils/route_metrics.dart';
 import '../utils/route_snapper.dart';
 
@@ -19,9 +21,75 @@ const int _kPacketTimeoutMs = 7000;
 // Battery level below which GPS polling is throttled (0–100).
 const int _kLowBatteryThreshold = 15;
 
+/// Minimum movement (m) by self or selected peer before recalculating a route.
+const double kRouteRecalcMoveMeters = 25.0;
+
+/// Minimum time between automatic route recalculations.
+const Duration kRouteRecalcMinInterval = Duration(seconds: 10);
+
+/// Injectable routing service so unit tests can simulate delayed responses.
+final routingServiceProvider = Provider<RoutingService>((ref) => RoutingService());
+
+const List<int> kPeerColorPalette = [
+  0xFFFF8C42,
+  0xFF7C4DFF,
+  0xFFFF4081,
+  0xFFFFD740,
+  0xFF40C4FF,
+];
+
+class PeerState {
+  final String deviceId;
+  final String name;
+  final LatLng position;
+  final double accuracy;
+  final double heading;
+  final double speedKmh;
+  final DateTime lastSeen;
+  final int colorValue;
+  final bool isTimeout;
+
+  const PeerState({
+    required this.deviceId,
+    required this.name,
+    required this.position,
+    this.accuracy = 10.0,
+    this.heading = 0.0,
+    this.speedKmh = 0.0,
+    required this.lastSeen,
+    required this.colorValue,
+    this.isTimeout = false,
+  });
+
+  PeerState copyWith({
+    String? name,
+    LatLng? position,
+    double? accuracy,
+    double? heading,
+    double? speedKmh,
+    DateTime? lastSeen,
+    bool? isTimeout,
+  }) {
+    return PeerState(
+      deviceId: deviceId,
+      name: name ?? this.name,
+      position: position ?? this.position,
+      accuracy: accuracy ?? this.accuracy,
+      heading: heading ?? this.heading,
+      speedKmh: speedKmh ?? this.speedKmh,
+      lastSeen: lastSeen ?? this.lastSeen,
+      colorValue: colorValue,
+      isTimeout: isTimeout ?? this.isTimeout,
+    );
+  }
+}
+
 class TrackingData {
   final LatLng? myPos;
+  final double myAccuracy;
   final LatLng? peerPos;
+  final Map<String, PeerState> peers;
+  final String? selectedPeerId;
   final double myHeading;
   final double peerHeading;
   final double mySpeedKmh;
@@ -51,7 +119,10 @@ class TrackingData {
 
   const TrackingData({
     this.myPos,
+    this.myAccuracy = 0,
     this.peerPos,
+    this.peers = const {},
+    this.selectedPeerId,
     this.myHeading = 0,
     this.peerHeading = 0,
     this.myPath = const [],
@@ -76,12 +147,18 @@ class TrackingData {
 
   TrackingData copyWith({
     LatLng? myPos,
+    double? myAccuracy,
     LatLng? peerPos,
+    bool clearPeerPos = false,
+    Map<String, PeerState>? peers,
+    String? selectedPeerId,
+    bool clearSelectedPeer = false,
     double? myHeading,
     double? peerHeading,
     List<LatLng>? myPath,
     List<LatLng>? peerPath,
     List<LatLng>? routePoints,
+    bool clearRoute = false,
     String? distanceLabel,
     String? etaLabel,
     double? roadDistance,
@@ -100,17 +177,21 @@ class TrackingData {
   }) {
     return TrackingData(
       myPos: myPos ?? this.myPos,
-      peerPos: peerPos ?? this.peerPos,
+      myAccuracy: myAccuracy ?? this.myAccuracy,
+      peerPos: clearPeerPos ? null : (peerPos ?? this.peerPos),
+      peers: peers ?? this.peers,
+      selectedPeerId:
+          clearSelectedPeer ? null : (selectedPeerId ?? this.selectedPeerId),
       myHeading: myHeading ?? this.myHeading,
       peerHeading: peerHeading ?? this.peerHeading,
       myPath: myPath ?? this.myPath,
       peerPath: peerPath ?? this.peerPath,
-      routePoints: routePoints ?? this.routePoints,
-      distanceLabel: distanceLabel ?? this.distanceLabel,
-      etaLabel: etaLabel ?? this.etaLabel,
+      routePoints: clearRoute ? const [] : (routePoints ?? this.routePoints),
+      distanceLabel: clearRoute ? '—' : (distanceLabel ?? this.distanceLabel),
+      etaLabel: clearRoute ? '—' : (etaLabel ?? this.etaLabel),
       isPeerTimeout: isPeerTimeout ?? this.isPeerTimeout,
-      roadDistance: roadDistance ?? this.roadDistance,
-      roadDuration: roadDuration ?? this.roadDuration,
+      roadDistance: clearRoute ? 0 : (roadDistance ?? this.roadDistance),
+      roadDuration: clearRoute ? 0 : (roadDuration ?? this.roadDuration),
       targetBearing: targetBearing ?? this.targetBearing,
       isCompassMode: isCompassMode ?? this.isCompassMode,
       mySpeedKmh: mySpeedKmh ?? this.mySpeedKmh,
@@ -119,43 +200,57 @@ class TrackingData {
       isPeerSpotlighting: isPeerSpotlighting ?? this.isPeerSpotlighting,
       isGpsLost: isGpsLost ?? this.isGpsLost,
       showBatteryWarning: showBatteryWarning ?? this.showBatteryWarning,
-      isRouteFallback: isRouteFallback ?? this.isRouteFallback,
+      isRouteFallback:
+          clearRoute ? false : (isRouteFallback ?? this.isRouteFallback),
       travelMode: travelMode ?? this.travelMode,
     );
   }
 }
 
-/// Guards against stale route responses overwriting newer travel-mode picks.
+/// Guards against stale route responses overwriting newer mode or peer picks.
 class RouteRequestTracker {
   int _seq = 0;
   TravelMode activeMode;
+  String? activePeerId;
 
-  RouteRequestTracker({this.activeMode = TravelMode.walking});
+  RouteRequestTracker({
+    this.activeMode = TravelMode.walking,
+    this.activePeerId,
+  });
 
-  ({int seq, TravelMode mode}) startRequest() =>
-      (seq: ++_seq, mode: activeMode);
+  ({int seq, TravelMode mode, String? peerId}) startRequest() =>
+      (seq: ++_seq, mode: activeMode, peerId: activePeerId);
 
   void switchMode(TravelMode next) {
     activeMode = next;
     _seq++;
   }
 
-  bool isCurrent(int seq, TravelMode mode) =>
-      seq == _seq && mode == activeMode;
+  void selectPeer(String? peerId) {
+    activePeerId = peerId;
+    _seq++;
+  }
+
+  bool isCurrent(int seq, TravelMode mode, String? peerId) =>
+      seq == _seq && mode == activeMode && peerId == activePeerId;
 }
 
 class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
   StreamSubscription<Position>? _gpsSub;
   StreamSubscription? _ablySub;
+  StreamSubscription<ably.PresenceMessage>? _presenceSub;
   Timer? _watchdog;
   Timer? _batteryTimer;
   bool _started = false;
+  bool _foregroundPublishing = true;
   bool _isBatteryLow = false;
   bool _batteryWarningShown = false;
   bool _gpsRetryPending = false; // Fix 2.2: prevents stacked retry timers
   bool _stopped = false; // set once teardown starts; blocks late GPS packets
+  AblyService? _activeAblyService;
+  String? _activeDeviceId;
 
-  final RoutingService _routingService = RoutingService();
+  RoutingService get _routingService => ref.read(routingServiceProvider);
   final RouteRequestTracker _routeTracker = RouteRequestTracker();
   bool _batteryAwareEnabled = true;
 
@@ -166,12 +261,7 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
   String? _currentSessionCode;
   DateTime _lastPeerPacket = DateTime.fromMillisecondsSinceEpoch(0);
 
-  // 🟢 FIXED: Class-level Filter Declarations
-  final KalmanFilter _myLatFilter = KalmanFilter(q: 0.0001, r: 0.001);
-  final KalmanFilter _myLngFilter = KalmanFilter(q: 0.0001, r: 0.001);
-  KalmanFilter? _peerLatFilter;
-  KalmanFilter? _peerLngFilter;
-  bool _filtersInitialized = false;
+  final LocationGate _locationGate = LocationGate();
 
   @override
   Future<TrackingData> build() async {
@@ -224,6 +314,8 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
     debugPrint('[LiveTracking] Ably ready, starting tracking...');
 
     final myDeviceId = session.deviceId!;
+    _activeAblyService = ablyService;
+    _activeDeviceId = myDeviceId;
     final settings = ref.read(settingsProvider);
     _routeTracker.switchMode(settings.defaultTravelMode);
     _batteryAwareEnabled = settings.batteryAwarePolling;
@@ -237,11 +329,11 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
           _batteryTimer = null;
           if (_isBatteryLow) {
             _isBatteryLow = false;
-            if (_started && !_stopped) {
+            if (_started && !_stopped && _foregroundPublishing) {
               _startGpsPublisher(ablyService, myDeviceId);
             }
           }
-        } else if (_started && !_stopped) {
+        } else if (_started && !_stopped && _foregroundPublishing) {
           _startBatteryMonitor(ablyService, myDeviceId);
         }
       },
@@ -249,12 +341,27 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
 
     final initialPaths = await _loadHistory(_currentSessionCode!);
 
-    _startGpsPublisher(ablyService, myDeviceId);
-    _startPeerListener(ablyService, myDeviceId);
-    _startWatchdog(_currentSessionCode!);
-    if (_batteryAwareEnabled) {
-      _startBatteryMonitor(ablyService, myDeviceId);
+    // Check if the app is currently backgrounded; if so, leave publishing to
+    // the background service until `setForegroundPublishing(true)` is called.
+    AppLifecycleState? lifecycleState;
+    try {
+      lifecycleState = WidgetsBinding.instance.lifecycleState;
+    } catch (_) {
+      lifecycleState = null;
     }
+    _foregroundPublishing = lifecycleState != AppLifecycleState.paused &&
+        lifecycleState != AppLifecycleState.hidden &&
+        lifecycleState != AppLifecycleState.detached;
+
+    if (_foregroundPublishing) {
+      _startGpsPublisher(ablyService, myDeviceId);
+      if (_batteryAwareEnabled) {
+        _startBatteryMonitor(ablyService, myDeviceId);
+      }
+    }
+    _startPeerListener(ablyService, myDeviceId);
+    _startPresenceRoster(ablyService, myDeviceId);
+    _startWatchdog(_currentSessionCode!);
 
     return TrackingData(
       myPath: initialPaths.$1,
@@ -281,6 +388,56 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
     // Tell peer we found them — turns off their pulse too
     ref.read(ablyServiceProvider).publishSpotlight(false);
     state = AsyncData(current.copyWith(isPeerSpotlighting: false));
+  }
+
+  /// Selects or toggles a peer locally to draw ONE route from me to them.
+  /// - Tapping the already-selected peer (or passing null) clears selection & route.
+  /// - Switching peers clears the old route before requesting the new one.
+  /// - Never broadcasts anything to other participants.
+  void selectPeer(String? deviceId) {
+    final current = state.valueOrNull;
+    if (current == null) return;
+
+    // Deselect
+    if (deviceId == null || deviceId == current.selectedPeerId) {
+      _routeTracker.selectPeer(null);
+      _lastRouteFetch = null;
+      _lastRoutePos = null;
+      _lastRoutePeer = null;
+      _routeFetchInFlight = false;
+      state = AsyncData(
+        current.copyWith(
+          clearSelectedPeer: true,
+          clearPeerPos: true,
+          clearRoute: true,
+        ),
+      );
+      return;
+    }
+
+    final peer = current.peers[deviceId];
+    if (peer == null) return;
+
+    // Clear old route immediately before requesting the new one.
+    _routeTracker.selectPeer(deviceId);
+    _lastRouteFetch = null;
+    _lastRoutePos = null;
+    _lastRoutePeer = null;
+    _routeFetchInFlight = false;
+
+    final nextState = current.copyWith(
+      selectedPeerId: deviceId,
+      peerPos: peer.position,
+      peerHeading: peer.heading,
+      peerSpeedKmh: peer.speedKmh,
+      isPeerTimeout: peer.isTimeout,
+      clearRoute: true,
+    );
+    state = AsyncData(_recalc(nextState));
+
+    if (_currentSessionCode != null && nextState.myPos != null) {
+      _maybeUpdateRoute(nextState.myPos, peer.position, force: true);
+    }
   }
 
   /// Switches this user's travel mode for the current tracking session only.
@@ -328,10 +485,53 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
     }
   }
 
+  /// Whether the foreground isolate currently owns GPS publishing.
+  bool get isForegroundPublishing => _foregroundPublishing && _gpsSub != null;
+
+  /// Hands GPS publishing ownership between foreground and background isolates
+  /// so both never run at the same time. When resuming foreground publishing,
+  /// [seedPosition] seeds [LocationGate] so a poor first fix (> 30 m) after
+  /// handover is rejected.
+  void setForegroundPublishing(
+    bool enabled, {
+    LatLng? seedPosition,
+    double? seedAccuracy,
+  }) {
+    if (!enabled) {
+      _foregroundPublishing = false;
+      _gpsSub?.cancel();
+      _gpsSub = null;
+      _batteryTimer?.cancel();
+      _batteryTimer = null;
+      _gpsRetryPending = false;
+      return;
+    }
+
+    if (seedPosition != null) {
+      _locationGate.seed(
+        seedPosition,
+        accuracy: seedAccuracy ?? kMinStationaryRadiusMeters,
+      );
+    }
+
+    if (_foregroundPublishing && _gpsSub != null) return;
+    _foregroundPublishing = true;
+    final ably = _activeAblyService;
+    final deviceId = _activeDeviceId;
+    if (_started && !_stopped && ably != null && deviceId != null) {
+      _startGpsPublisher(ably, deviceId);
+      if (_batteryAwareEnabled) {
+        _startBatteryMonitor(ably, deviceId);
+      }
+    }
+  }
+
   // ── Task 12 & 13: GPS publisher with error handling + battery throttle ───
 
   void _startGpsPublisher(AblyService ablyService, String myDeviceId) {
     _gpsSub?.cancel();
+    _gpsSub = null;
+    if (_stopped || !_foregroundPublishing) return;
 
     final interval = _isBatteryLow
         ? const Duration(seconds: 5)   // Task 13: throttled
@@ -341,48 +541,94 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
       locationSettings: _locationSettings(interval),
     ).listen(
       (pos) {
-        // Late packet after teardown — must never publish.
-        if (_stopped) return;
+        // Late packet after teardown or handover to background — never publish.
+        if (_stopped || !_foregroundPublishing) return;
 
         // Recover from GPS loss if it was previously flagged
         final current = state.valueOrNull ?? const TrackingData();
         final wasLost = current.isGpsLost;
 
-        if (!_filtersInitialized) {
-          _myLatFilter.reset(pos.latitude);
-          _myLngFilter.reset(pos.longitude);
-          _filtersInitialized = true;
-        }
-
-        final smoothLat = _myLatFilter.filter(pos.latitude);
-        final smoothLng = _myLngFilter.filter(pos.longitude);
-        final rawMe = LatLng(smoothLat, smoothLng);
-
-        LatLng me = rawMe;
-        if (current.routePoints.isNotEmpty) {
-          me = RouteSnapper.snapToRoute(rawMe, current.routePoints);
-        }
-
-        ablyService.publishLocation(
-          myDeviceId,
-          smoothLat,
-          smoothLng,
-          heading: pos.heading,
-          speed: pos.speed,
+        final gateRes = _locationGate.process(
+          latitude: pos.latitude,
+          longitude: pos.longitude,
+          accuracy: pos.accuracy,
+          speedMps: pos.speed,
         );
 
-        final speedKmh = (pos.speed < 0 ? 0.0 : pos.speed) * 3.6;
+        if (!gateRes.accepted || gateRes.position == null) {
+          if (kDebugMode) {
+            debugPrint(
+              '[GPS_RAW] time=${pos.timestamp.toIso8601String()} '
+              'lat=${pos.latitude.toStringAsFixed(6)} '
+              'lng=${pos.longitude.toStringAsFixed(6)} '
+              'accuracy=${pos.accuracy.toStringAsFixed(1)}m '
+              'speed=${pos.speed.toStringAsFixed(2)}m/s '
+              'moved=false (rejected_accuracy)',
+            );
+          }
+          return;
+        }
+
+        final prevMe = current.myPos;
+        LatLng me = gateRes.position!;
+        // Route snapping uses ONLY the currently selected peer's route.
+        final hasSelectedRoute =
+            current.selectedPeerId != null && current.routePoints.isNotEmpty;
+        if (!gateRes.isStationary && hasSelectedRoute) {
+          me = RouteSnapper.snapToRoute(me, current.routePoints);
+        }
+
+        if (kDebugMode) {
+          final moved = prevMe == null ||
+              prevMe.latitude != me.latitude ||
+              prevMe.longitude != me.longitude;
+          debugPrint(
+            '[GPS_RAW] time=${pos.timestamp.toIso8601String()} '
+            'lat=${pos.latitude.toStringAsFixed(6)} '
+            'lng=${pos.longitude.toStringAsFixed(6)} '
+            'accuracy=${pos.accuracy.toStringAsFixed(1)}m '
+            'speed=${pos.speed.toStringAsFixed(2)}m/s '
+            'moved=$moved',
+          );
+        }
+
+        final headingToPublish =
+            gateRes.isStationary ? current.myHeading : pos.heading;
+        ablyService.publishLocation(
+          myDeviceId,
+          me.latitude,
+          me.longitude,
+          heading: headingToPublish,
+          speed: gateRes.isStationary ? 0.0 : pos.speed,
+        );
+        unawaited(
+          ablyService.updatePresenceLocation(
+            lat: me.latitude,
+            lng: me.longitude,
+            accuracy: gateRes.accuracy,
+          ),
+        );
+
+        final speedKmh =
+            gateRes.isStationary ? 0.0 : (pos.speed < 0 ? 0.0 : pos.speed) * 3.6;
         state = AsyncData(
           _recalc(
             current.copyWith(
               myPos: me,
-              myHeading: pos.heading,
+              myAccuracy: gateRes.accuracy,
+              myHeading: headingToPublish,
               mySpeedKmh: speedKmh,
               // Clear GPS lost flag now that we have a fix
               isGpsLost: wasLost ? false : current.isGpsLost,
             ),
           ),
         );
+
+        final selectedId = current.selectedPeerId;
+        final selectedPeer = selectedId != null ? current.peers[selectedId] : null;
+        if (_currentSessionCode != null && selectedPeer != null) {
+          _maybeUpdateRoute(me, selectedPeer.position);
+        }
       },
       // Fix 2.2: GPS stream error — flag loss and schedule auto-recovery.
       // The stream closes on error so we must restart it explicitly.
@@ -401,7 +647,7 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
             _gpsRetryPending = true;
             Future.delayed(const Duration(seconds: 10), () {
               _gpsRetryPending = false;
-              if (_started && !_stopped) {
+              if (_started && !_stopped && _foregroundPublishing) {
                 debugPrint('[GPS] Retrying stream after error...');
                 _startGpsPublisher(ablyService, myDeviceId);
               }
@@ -436,9 +682,12 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
   // ── Task 13: Battery monitor — polls every 60s, restarts GPS on change ───
   void _startBatteryMonitor(AblyService ablyService, String myDeviceId) {
     _batteryTimer?.cancel();
+    if (_stopped || !_foregroundPublishing) return;
     _batteryTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
+      if (_stopped || !_foregroundPublishing) return;
       try {
         final int level = await _getBatteryLevel();
+        if (_stopped || !_foregroundPublishing) return;
         final nowLow = level <= _kLowBatteryThreshold;
 
         if (nowLow != _isBatteryLow) {
@@ -525,32 +774,41 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
         final rawHeading = update.heading;
         final rawSpeed = update.speed;
         final peerSpeedKmh = (rawSpeed < 0 ? 0.0 : rawSpeed) * 3.6;
-        // Peer filter initialization using reset()
-        if (_peerLatFilter == null || _peerLngFilter == null) {
-          _peerLatFilter = KalmanFilter(q: 0.0001, r: 0.001);
-          _peerLngFilter = KalmanFilter(q: 0.0001, r: 0.001);
-          _peerLatFilter!.reset(rawLat);
-          _peerLngFilter!.reset(rawLng);
-        }
-
-        final peer = LatLng(
-          _peerLatFilter!.filter(rawLat),
-          _peerLngFilter!.filter(rawLng),
-        );
+        // Phase 2: Do not Kalman filter peer positions again; animate only.
+        final peer = LatLng(rawLat, rawLng);
 
         _lastPeerPacket = DateTime.now();
         final current = state.valueOrNull ?? const TrackingData();
+        final updatedPeers = Map<String, PeerState>.from(current.peers);
+        final existingPeer = updatedPeers[senderId];
+        final colorValue = existingPeer?.colorValue ??
+            kPeerColorPalette[updatedPeers.length % kPeerColorPalette.length];
+        updatedPeers[senderId] = PeerState(
+          deviceId: senderId,
+          name: existingPeer?.name ?? senderId,
+          position: peer,
+          accuracy: existingPeer?.accuracy ?? 10.0,
+          heading: rawHeading,
+          speedKmh: peerSpeedKmh,
+          lastSeen: DateTime.now(),
+          colorValue: colorValue,
+          isTimeout: false,
+        );
+        final selectedId = current.selectedPeerId;
+        final isSelectedSender = selectedId != null && selectedId == senderId;
+        final selectedPeer = isSelectedSender ? updatedPeers[selectedId] : null;
 
-        if (_currentSessionCode != null) {
-          _maybeUpdateRoute(current.myPos, peer);
+        if (_currentSessionCode != null && selectedPeer != null) {
+          _maybeUpdateRoute(current.myPos, selectedPeer.position);
         }
 
         state = AsyncData(
           current.copyWith(
-            peerPos: peer,
-            peerHeading: rawHeading,
-            peerSpeedKmh: peerSpeedKmh,
-            isPeerTimeout: false,
+            peers: updatedPeers,
+            peerPos: isSelectedSender ? selectedPeer!.position : null,
+            peerHeading: isSelectedSender ? selectedPeer!.heading : null,
+            peerSpeedKmh: isSelectedSender ? selectedPeer!.speedKmh : null,
+            isPeerTimeout: isSelectedSender ? false : null,
           ),
         );
 
@@ -560,6 +818,82 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
         debugPrint('[PeerListener] Stream error: $err');
       },
     );
+  }
+
+  void _startPresenceRoster(AblyService ablyService, String myDeviceId) {
+    void applyPresenceMsg(ably.PresenceMessage msg) {
+      if (_stopped) return;
+      final clientId = msg.clientId;
+      if (clientId == null || clientId.isEmpty || clientId == myDeviceId) {
+        return;
+      }
+      final current = state.valueOrNull;
+      if (current == null) return;
+      final updatedPeers = Map<String, PeerState>.from(current.peers);
+
+      if (msg.action == ably.PresenceAction.leave ||
+          msg.action == ably.PresenceAction.absent) {
+        updatedPeers.remove(clientId);
+      } else if (msg.data is Map) {
+        final data = Map<String, dynamic>.from(msg.data as Map);
+        final lat = (data['lat'] as num?)?.toDouble();
+        final lng = (data['lng'] as num?)?.toDouble();
+        final acc = (data['accuracy'] as num?)?.toDouble() ?? 10.0;
+        if (lat != null && lng != null) {
+          final existing = updatedPeers[clientId];
+          final colorValue = existing?.colorValue ??
+              kPeerColorPalette[updatedPeers.length % kPeerColorPalette.length];
+          updatedPeers[clientId] = PeerState(
+            deviceId: clientId,
+            name: existing?.name ?? clientId,
+            position: LatLng(lat, lng),
+            accuracy: acc,
+            heading: existing?.heading ?? 0.0,
+            speedKmh: existing?.speedKmh ?? 0.0,
+            lastSeen: DateTime.now(),
+            colorValue: colorValue,
+            isTimeout: false,
+          );
+        }
+      }
+
+      final selectedLeft = current.selectedPeerId != null &&
+          !updatedPeers.containsKey(current.selectedPeerId);
+      if (selectedLeft) {
+        _routeTracker.selectPeer(null);
+        _lastRouteFetch = null;
+        _lastRoutePos = null;
+        _lastRoutePeer = null;
+        _routeFetchInFlight = false;
+        state = AsyncData(
+          current.copyWith(
+            peers: updatedPeers,
+            clearSelectedPeer: true,
+            clearPeerPos: true,
+            clearRoute: true,
+          ),
+        );
+      } else {
+        final selectedId = current.selectedPeerId;
+        final active = selectedId != null ? updatedPeers[selectedId] : null;
+        state = AsyncData(
+          current.copyWith(
+            peers: updatedPeers,
+            peerPos: active?.position,
+            peerHeading: active?.heading ?? current.peerHeading,
+            peerSpeedKmh: active?.speedKmh ?? current.peerSpeedKmh,
+          ),
+        );
+      }
+    }
+
+    ablyService.getLocationPresenceMembers().then((members) {
+      for (final m in members) {
+        applyPresenceMsg(m);
+      }
+    });
+    _presenceSub?.cancel();
+    _presenceSub = ablyService.subscribeToLocationPresence(applyPresenceMsg);
   }
 
   /// Member ids allowed to publish locations for this receiver.
@@ -601,7 +935,7 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
     LatLng peerPos, {
     bool force = false,
   }) async {
-    if (myPos == null || _stopped) return;
+    if (myPos == null || _stopped || _routeTracker.activePeerId == null) return;
     if (!force && _routeFetchInFlight) return;
 
     final now = DateTime.now();
@@ -630,15 +964,14 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
         ? null
         : now.difference(_lastRouteFetch!);
 
-    // Refresh when either end of the route has meaningfully moved. Tracking
-    // only self-movement meant the route (and its ETA) stayed stale whenever
-    // the peer was the one moving. 15s is the floor, so a 1 Hz packet stream
-    // cannot hammer the routing provider.
+    // Recalculate only when self or selected peer moved > 25 m and at most
+    // once every 10 s.
     final needsFetch =
         force ||
         elapsed == null ||
-        (elapsed.inSeconds > 60 && distanceMoved > 200) ||
-        (elapsed.inSeconds > 15 && peerMoved > 150);
+        (elapsed >= kRouteRecalcMinInterval &&
+            (distanceMoved > kRouteRecalcMoveMeters ||
+                peerMoved > kRouteRecalcMoveMeters));
     if (!needsFetch) return;
 
     final req = _routeTracker.startRequest();
@@ -655,10 +988,12 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
         deviceId: ref.read(sessionProvider).deviceId,
         mode: req.mode.name,
       );
-      if (_stopped || !_routeTracker.isCurrent(req.seq, req.mode)) return;
+      if (_stopped || !_routeTracker.isCurrent(req.seq, req.mode, req.peerId)) {
+        return;
+      }
 
       final current = state.valueOrNull;
-      if (current == null) return;
+      if (current == null || current.selectedPeerId != req.peerId) return;
 
       state = AsyncData(
         _recalc(
@@ -681,10 +1016,10 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
       );
     } catch (e) {
       debugPrint('[Routing] Error: $e — using straight-line estimate.');
-      if (!_stopped && _routeTracker.isCurrent(req.seq, req.mode)) {
+      if (!_stopped && _routeTracker.isCurrent(req.seq, req.mode, req.peerId)) {
         final fallback = RoadRoute.fallback(myPos, peerPos);
         final current = state.valueOrNull;
-        if (current != null) {
+        if (current != null && current.selectedPeerId == req.peerId) {
           state = AsyncData(
             _recalc(
               current.copyWith(
@@ -707,7 +1042,7 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
         }
       }
     } finally {
-      if (_routeTracker.isCurrent(req.seq, req.mode)) {
+      if (_routeTracker.isCurrent(req.seq, req.mode, req.peerId)) {
         _routeFetchInFlight = false;
       }
     }
@@ -789,16 +1124,38 @@ class LiveTrackingNotifier extends AutoDisposeAsyncNotifier<TrackingData> {
   /// more than once. Does not touch the shared [AblyService] connection.
   void _stopTrackingResources() {
     _stopped = true;
+    _foregroundPublishing = false;
     _gpsSub?.cancel();
     _gpsSub = null;
     _ablySub?.cancel();
     _ablySub = null;
+    _presenceSub?.cancel();
+    _presenceSub = null;
     _watchdog?.cancel();
     _watchdog = null;
     _batteryTimer?.cancel();
     _batteryTimer = null;
     _gpsRetryPending = false;
     _started = false;
+    _activeAblyService = null;
+    _activeDeviceId = null;
+    _routeTracker.selectPeer(null);
+    _lastRouteFetch = null;
+    _lastRoutePos = null;
+    _lastRoutePeer = null;
+    _routeFetchInFlight = false;
+    _locationGate.reset();
+    final current = state.valueOrNull;
+    if (current != null &&
+        (current.selectedPeerId != null || current.routePoints.isNotEmpty)) {
+      state = AsyncData(
+        current.copyWith(
+          clearSelectedPeer: true,
+          clearPeerPos: true,
+          clearRoute: true,
+        ),
+      );
+    }
   }
 
   void _dispose() {

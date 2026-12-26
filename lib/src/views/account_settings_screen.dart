@@ -125,6 +125,49 @@ class _AccountSettingsScreenState extends ConsumerState<AccountSettingsScreen> {
     }
   }
 
+  Future<void> _confirmAndDiscardSavedSession() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E293B),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text(
+          'Discard saved session?',
+          style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800),
+        ),
+        content: const Text(
+          'This removes the saved rejoin session from this device so you can '
+          'edit your username or reset your identity.',
+          style: TextStyle(color: Color(0xFF7A9BC0), fontSize: 13),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text(
+              'Cancel',
+              style: TextStyle(color: Color(0xFF7A9BC0)),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text(
+              'Discard',
+              style: TextStyle(
+                color: TraceColors.accent,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await SessionNotifier.discardSavedSession();
+    await _refreshSessionLock();
+    if (mounted) _showSnack('Saved session discarded.');
+  }
+
   void _showSnack(String message, {bool isError = false}) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -150,6 +193,14 @@ class _AccountSettingsScreenState extends ConsumerState<AccountSettingsScreen> {
       _usernameController.text = user.username;
       _controllerInitialized = true;
     }
+
+    final sessionState = ref.watch(sessionProvider);
+    final isActivelyInSession = sessionState.status == SessionStatus.waiting ||
+        sessionState.status == SessionStatus.tracking ||
+        sessionState.status == SessionStatus.loading ||
+        sessionState.status == SessionStatus.disconnected;
+    final canDiscardSavedSession =
+        !_checkingSession && _hasActiveOrRejoinSession && !isActivelyInSession;
 
     final identityLocked =
         _checkingSession || _hasActiveOrRejoinSession || _isResetting;
@@ -235,14 +286,34 @@ class _AccountSettingsScreenState extends ConsumerState<AccountSettingsScreen> {
                             ),
                     ),
                     if (_hasActiveOrRejoinSession && !_checkingSession)
-                      const Padding(
-                        padding: EdgeInsets.only(top: 10),
-                        child: Text(
-                          'Finish or leave your active session to change username or reset identity.',
-                          style: TextStyle(
-                            color: Color(0xFFFFC857),
-                            fontSize: 12,
-                          ),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Finish or leave your active session to change username or reset identity.',
+                              style: TextStyle(
+                                color: Color(0xFFFFC857),
+                                fontSize: 12,
+                              ),
+                            ),
+                            if (canDiscardSavedSession) ...[
+                              const SizedBox(height: 8),
+                              TextButton.icon(
+                                onPressed: _confirmAndDiscardSavedSession,
+                                style: TextButton.styleFrom(
+                                  foregroundColor: TraceColors.accent,
+                                  padding: EdgeInsets.zero,
+                                ),
+                                icon: const Icon(
+                                  Icons.link_off_rounded,
+                                  size: 16,
+                                ),
+                                label: const Text('Discard saved session'),
+                              ),
+                            ],
+                          ],
                         ),
                       ),
                   ],
